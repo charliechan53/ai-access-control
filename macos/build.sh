@@ -22,7 +22,7 @@ swiftc \
   -framework Cocoa \
   make_icon.swift \
   -o /tmp/make_icon
-/tmp/make_icon "$RES_DIR/AppIcon.icns"
+/tmp/make_icon "$RES_DIR/AppIcon.icns" "AppIcon.png"
 
 swiftc \
   -O \

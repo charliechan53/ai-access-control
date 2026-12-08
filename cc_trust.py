@@ -17,15 +17,21 @@ Tools and the files they trust from:
                   (the same file ChatGPT.app writes)
   OpenCode        ~/.config/opencode/opencode.json[c], <folder>/opencode.json[c],
                   and ~/.local/share/opencode/opencode.db (projects & sessions)
+  VS Code         ~/.vscode-shared/sharedStorage/state.vscdb (or legacy
+                  Code/User/globalStorage/state.vscdb), Code/User/settings.json,
+                  and agent-host-config.json
+  Copilot CLI     ~/.copilot/config.json (trustedFolders), ~/.copilot/settings.json,
+                  ~/.copilot/permissions-config.json, and ~/.copilot/session-state
 
-Also supports live/cached usage & quota monitoring (--usage / /api/usage)
-and harness version checking & updates (--versions / /api/versions).
+Also supports live/cached usage & quota monitoring (--usage / /api/usage),
+harness version checking & updates (--versions / /api/versions), and
+model-training & telemetry privacy checks (--privacy).
 
 Every write copies the old file into ~/.ai-access-backups/ first.
 The server listens on 127.0.0.1 only and needs a per-run token.
 Python stdlib only.
 """
-import argparse, json, os, re, secrets, shutil, sqlite3, subprocess, sys, tempfile, threading, time, webbrowser
+import argparse, json, os, platform, plistlib, re, secrets, shutil, sqlite3, subprocess, sys, tempfile, threading, time, webbrowser
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 try:
@@ -45,17 +51,47 @@ import urllib.error, urllib.request
 CLAUDE_KINDS = ("allow", "ask", "deny", "additionalDirectories")
 ANTIGRAVITY_KINDS = ("allow", "ask", "deny")
 OPENCODE_KINDS = ("allow", "ask", "deny")
+VSCODE_KINDS = ("allow", "ask", "deny")
+COPILOT_KINDS = ("allowedUrls", "deniedUrls")
+TOOL_IDS = ("claude", "grok", "antigravity", "codex", "opencode", "vscode", "copilot")
 APPS = {
     "claude": "Claude",
     "grok": "Grok Bot",
     "antigravity": "Antigravity",
     "codex": "ChatGPT",
     "opencode": "OpenCode",
+    "vscode": "Visual Studio Code",
 }
+
+
+def _win_app_exe(tool_id: str) -> str | None:
+    if sys.platform != "win32" or tool_id != "vscode":
+        return None
+    for base in (os.environ.get("LOCALAPPDATA"), os.environ.get("ProgramFiles"), os.environ.get("ProgramFiles(x86)")):
+        if not base:
+            continue
+        exe = Path(base) / "Programs" / "Microsoft VS Code" / "Code.exe"
+        if exe.is_file():
+            return str(exe)
+        exe2 = Path(base) / "Microsoft VS Code" / "Code.exe"
+        if exe2.is_file():
+            return str(exe2)
+    return None
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 HEADER_RE = re.compile(
     r'^\[(folders|projects)\.(?:"((?:\\.|[^"\\])*)"|\'([^\'\\]*)\')\]\s*$'
 )
+_SUBPROC_KW = {"creationflags": subprocess.CREATE_NO_WINDOW} if sys.platform == "win32" else {}
+
+
+def _cmd_args(args: list[str]) -> list[str]:
+    if sys.platform == "win32" and args and str(args[0]).lower().endswith((".cmd", ".bat")):
+        return ["cmd.exe", "/c", *args]
+    return args
+
+
+def _sqlite_ro(path: Path, timeout: float = 2.0):
+    return sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=timeout)
 
 
 # ---------- small helpers ----------
@@ -133,6 +169,42 @@ def upsert_toml_table(text: str, section: str, key: str, body_lines: list[str]) 
     return join_lines(lines)
 
 
+def _set_toml_section_key(text: str, section: str, key: str, value_literal: str) -> str:
+    """Set `key = value_literal` inside `[section]` (or append `[section]`), preserving comments."""
+    nl = newline_of(text or "\n")
+    lines = text.splitlines(keepends=True) if text else []
+    target_hdr = f"[{section}]"
+    key_re = re.compile(rf"^(\s*){re.escape(key)}\s*=")
+    for i, line in enumerate(lines):
+        if line.strip() != target_hdr:
+            continue
+        end = len(lines)
+        for j in range(i + 1, len(lines)):
+            if lines[j].lstrip().startswith("["):
+                end = j
+                break
+        for k in range(i + 1, end):
+            raw = lines[k].strip()
+            if not raw or raw.startswith("#"):
+                continue
+            m = key_re.match(lines[k])
+            if m:
+                lines[k] = f"{m.group(1)}{key} = {value_literal}{nl}"
+                res = join_lines(lines)
+                tomllib.loads(res)
+                return res
+        lines.insert(i + 1, f"{key} = {value_literal}{nl}")
+        res = join_lines(lines)
+        tomllib.loads(res)
+        return res
+    if lines and lines[-1].strip() != "":
+        lines.append(nl)
+    lines.extend([f"{target_hdr}{nl}", f"{key} = {value_literal}{nl}"])
+    res = join_lines(lines)
+    tomllib.loads(res)
+    return res
+
+
 def body_assignments(body_lines):
     """Non-comment assignment keys in a table body."""
     keys = []
@@ -208,6 +280,22 @@ def remove_toml_string(text: str, key: str, value: str) -> str:
 
 def proc_running(basenames: tuple[str, ...], arg_markers: tuple[str, ...] = ()) -> bool:
     try:
+        if sys.platform == "win32":
+            out = subprocess.run(
+                ["tasklist", "/FO", "CSV", "/NH"],
+                capture_output=True,
+                text=True,
+                **_SUBPROC_KW,
+            )
+            if out.returncode == 0:
+                targets = {b.lower() for b in basenames} | {f"{b.lower()}.exe" for b in basenames}
+                for line in out.stdout.splitlines():
+                    if not line.strip().startswith('"'):
+                        continue
+                    img = line.split('"', 2)[1].strip().lower()
+                    if img in targets:
+                        return True
+            return False
         out = subprocess.run(["ps", "-ax", "-o", "comm="], capture_output=True, text=True)
         if out.returncode == 0:
             for line in out.stdout.splitlines():
@@ -232,7 +320,9 @@ def is_wide(path: str, home: Path) -> bool:
         return False
     if not p.is_absolute():
         return False
-    if p == Path("/") or p == home:
+    if p == Path("/") or p.parent == p or p == home:
+        return True
+    if sys.platform == "win32" and str(p).lower() == str(home).lower():
         return True
     try:
         if home.is_relative_to(p):
@@ -240,7 +330,11 @@ def is_wide(path: str, home: Path) -> bool:
     except (ValueError, OSError):
         pass
     sensitive = {home / name for name in ("Downloads", "Desktop", "Documents", "Library")}
-    sensitive.add(home / "Library" / "Preferences")
+    if sys.platform == "darwin":
+        sensitive.add(home / "Library" / "Preferences")
+    if sys.platform == "win32":
+        pl = str(p).lower()
+        return pl in {str(s).lower() for s in sensitive}
     return p in sensitive
 
 
@@ -258,20 +352,21 @@ class Backups:
     def write_text(self, path: Path, text: str, mode: int | None = None):
         self.root.mkdir(parents=True, exist_ok=True)
         if path.exists():
-            tag = str(path).replace(os.sep, "_").strip("_")
+            tag = re.sub(r'[\\/:*?"<>|]+', "_", str(path)).strip("_")
             stamp = time.strftime("%Y%m%d-%H%M%S") + f"-{time.time_ns() % 10**6:06d}"
             shutil.copy2(path, self.root / f"{tag}.{stamp}")
         path.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=path.name + ".", suffix=".tmp")
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(text)
-        if path.exists():
-            try:
-                os.chmod(tmp, path.stat().st_mode & 0o777)
-            except OSError:
-                pass
-        elif mode is not None:
-            os.chmod(tmp, mode)
+        if sys.platform != "win32":
+            if path.exists():
+                try:
+                    os.chmod(tmp, path.stat().st_mode & 0o777)
+                except OSError:
+                    pass
+            elif mode is not None:
+                os.chmod(tmp, mode)
         os.replace(tmp, path)
 
     def write_json(self, path: Path, data, mode: int | None = None):
@@ -279,7 +374,7 @@ class Backups:
 
     def archive_dir(self, path: Path):
         self.root.mkdir(parents=True, exist_ok=True)
-        tag = str(path).replace(os.sep, "_").strip("_")
+        tag = re.sub(r'[\\/:*?"<>|]+', "_", str(path)).strip("_")
         stamp = time.strftime("%Y%m%d-%H%M%S") + f"-{time.time_ns() % 10**6:06d}"
         dest = self.root / f"{tag}.{stamp}"
         shutil.move(str(path), str(dest))
@@ -367,6 +462,21 @@ def _find_cli(name: str, home: Path):
     found = shutil.which(name)
     if found:
         return found
+    if sys.platform == "win32":
+        dirs = [
+            home / ".local" / "bin",
+            home / ".opencode" / "bin",
+        ]
+        if os.environ.get("APPDATA"):
+            dirs.append(Path(os.environ["APPDATA"]) / "npm")
+        if os.environ.get("LOCALAPPDATA"):
+            dirs.append(Path(os.environ["LOCALAPPDATA"]) / "Programs" / "Microsoft VS Code" / "bin")
+        for d in dirs:
+            for ext in (".exe", ".cmd", ".bat"):
+                cand = d / f"{name}{ext}"
+                if cand.is_file():
+                    return str(cand)
+        return None
     for cand in (
         home / ".local" / "bin" / name,
         home / ".opencode" / "bin" / name,
@@ -494,9 +604,31 @@ def _fetch_npm_latest(pkg: str, timeout: float = 5.0):
         return None, str(e)
 
 
+def _fetch_vscode_latest(timeout: float = 4.0):
+    mach = platform.machine().lower()
+    if sys.platform == "win32":
+        arch = "win32-arm64-user" if "arm" in mach else "win32-x64-user"
+    elif sys.platform == "darwin":
+        arch = "darwin-arm64" if "arm" in mach else "darwin"
+    else:
+        arch = "linux-x64"
+    url = f"https://update.code.visualstudio.com/api/update/{arch}/stable/latest"
+    req = urllib.request.Request(url, headers={"User-Agent": "ai-access-monitor"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        raw = (data.get("name") or data.get("productVersion")) if isinstance(data, dict) else None
+        ver, _ = _parse_semver(raw)
+        if ver:
+            return ver, None
+        return None, "missing version field"
+    except (urllib.error.URLError, json.JSONDecodeError, OSError, TimeoutError) as e:
+        return None, str(e)
+
+
 def _run_cli_version(cli: str, timeout: float = 5.0):
     try:
-        proc = subprocess.run([cli, "--version"], capture_output=True, text=True, timeout=timeout)
+        proc = subprocess.run(_cmd_args([cli, "--version"]), capture_output=True, text=True, timeout=timeout, **_SUBPROC_KW)
     except (OSError, subprocess.TimeoutExpired) as e:
         return None, str(e)
     raw = ANSI_RE.sub("", (proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
@@ -520,10 +652,32 @@ def _version_pack(tool, installed, latest, update_available: bool, source: str, 
     }
 
 
+def _privacy_pack(tool, status: str, label: str, training: str, telemetry: str | None = None,
+                  portal_url: str | None = None, portal_label: str | None = None, details=None,
+                  can_disable_telemetry: bool = False, disable_hint: str | None = None):
+    return {
+        "id": tool.id,
+        "name": tool.name,
+        "status": status,
+        "label": label,
+        "training": training,
+        "telemetry": telemetry,
+        "portalUrl": portal_url,
+        "portalLabel": portal_label,
+        "details": details or [],
+        "canDisableTelemetry": bool(can_disable_telemetry),
+        "disableHint": disable_hint,
+    }
+
+
+def _env_truthy(val) -> bool:
+    return str(val or "").strip().lower() in ("1", "true", "yes", "on")
+
+
 def _run_update_cmd(tool, cmd: list[str], timeout: int = 180):
     before = tool.version_info().get("installed")
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        proc = subprocess.run(_cmd_args(cmd), capture_output=True, text=True, timeout=timeout, **_SUBPROC_KW)
         raw = ANSI_RE.sub("", (proc.stdout or "") + "\n" + (proc.stderr or ""))
         lines = [ln.strip() for ln in re.split(r"[\r\n]+", raw) if ln.strip()]
         output = "\n".join(lines[-6:]) if lines else f"exit {proc.returncode}"
@@ -616,12 +770,15 @@ class ClaudeTool:
     def _pack(self, projects, globals_, warnings, config_path, running, mode):
         projects.sort(key=lambda x: (x["exists"], x["trusted"] is True, x["path"].lower()))
         app_name = APPS.get(self.id)
-        has_app = bool(
-            app_name and (
-                (Path("/Applications") / f"{app_name}.app").exists()
-                or (self.home / "Applications" / f"{app_name}.app").exists()
-            )
-        )
+        has_app = False
+        if app_name:
+            if sys.platform == "darwin":
+                has_app = bool(
+                    (Path("/Applications") / f"{app_name}.app").exists()
+                    or (self.home / "Applications" / f"{app_name}.app").exists()
+                )
+            elif sys.platform == "win32":
+                has_app = _win_app_exe(self.id) is not None
         return {
             "id": self.id,
             "name": self.name,
@@ -632,6 +789,7 @@ class ClaudeTool:
             "globals": globals_,
             "projects": projects,
             "app": app_name if has_app else None,
+            "privacy": self.privacy(),
         }
 
     def _edit_projects(self, fn):
@@ -767,6 +925,74 @@ class ClaudeTool:
         if not cli:
             raise FileNotFoundError("claude CLI not found")
         return _run_update_cmd(self, [cli, "update"])
+
+    def privacy(self):
+        flags = {}
+        keys = (
+            "DISABLE_TELEMETRY",
+            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
+            "DISABLE_ERROR_REPORTING",
+            "CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY",
+        )
+        for k in keys:
+            if k in os.environ:
+                flags[k] = str(os.environ[k])
+        for f, _ in self.global_files:
+            data, _ = load_json(f)
+            env_map = data.get("env") if isinstance(data, dict) else None
+            if isinstance(env_map, dict):
+                for k in keys:
+                    if k in env_map:
+                        flags[k] = str(env_map[k])
+
+        cfg, _ = load_json(self.claude_json)
+        acct = cfg.get("oauthAccount") if isinstance(cfg, dict) and isinstance(cfg.get("oauthAccount"), dict) else {}
+        billing = acct.get("billingType") if isinstance(acct.get("billingType"), str) else None
+
+        telem_off = _env_truthy(flags.get("DISABLE_TELEMETRY")) or _env_truthy(
+            flags.get("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC")
+        )
+        status = "account" if telem_off else "telemetry"
+        label = "Check account" if telem_off else "Telemetry on"
+        training = "Account setting — turn off 'Help improve Claude' in Claude settings (not readable locally)."
+        telemetry = "Disabled locally" if telem_off else "Enabled (default — set DISABLE_TELEMETRY=1 to opt out)"
+        details = [f"{k}={v}" for k, v in sorted(flags.items())]
+        if billing:
+            details.append(f"billingType={billing}")
+        can_disable = False
+        disable_hint = None
+        if not telem_off:
+            _, ferr = load_json(self.global_files[0][0])
+            if ferr is None:
+                can_disable = True
+                disable_hint = 'Adds "env": { "DISABLE_TELEMETRY": "1" } to ~/.claude/settings.json (existing keys preserved, backed up first).'
+        return _privacy_pack(
+            self,
+            status,
+            label,
+            training,
+            telemetry,
+            "https://claude.ai/settings/data-privacy-controls",
+            "Claude Privacy",
+            details,
+            can_disable,
+            disable_hint,
+        )
+
+    def disable_telemetry(self):
+        f = self.global_files[0][0]
+        if f.is_file():
+            data, err = load_json(f)
+            if err or not isinstance(data, dict):
+                raise ValueError(f"cannot parse {f}: {err}")
+        else:
+            data = {}
+        env = data.setdefault("env", {})
+        if not isinstance(env, dict):
+            raise ValueError(f"{f}: env is not an object")
+        env["DISABLE_TELEMETRY"] = "1"
+        self.backups.write_json(f, data)
+        return 1
 
 
 class GrokTool:
@@ -1034,7 +1260,7 @@ class GrokTool:
             return 0
         conn = None
         try:
-            conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=1.0)
+            conn = _sqlite_ro(db, timeout=1.0)
             row = conn.execute("SELECT COUNT(*) FROM session_docs").fetchone()
             return int(row[0]) if row else 0
         except sqlite3.Error:
@@ -1053,7 +1279,7 @@ class GrokTool:
         if not cli:
             return _usage_pack(self, "unavailable", "grok usage", note="grok CLI not found.", stats=stats)
         try:
-            proc = subprocess.run([cli, "usage", "--json"], capture_output=True, text=True, timeout=6)
+            proc = subprocess.run(_cmd_args([cli, "usage", "--json"]), capture_output=True, text=True, timeout=6, **_SUBPROC_KW)
         except (OSError, subprocess.TimeoutExpired) as e:
             return _usage_pack(self, "unavailable", "grok usage", note=str(e), stats=stats)
         if proc.returncode == 0 and proc.stdout.strip():
@@ -1097,7 +1323,7 @@ class GrokTool:
         if not cli:
             return _version_pack(self, None, None, False, "grok", can_update=False, note="grok CLI not found.")
         try:
-            proc = subprocess.run([cli, "update", "--check", "--json"], capture_output=True, text=True, timeout=8)
+            proc = subprocess.run(_cmd_args([cli, "update", "--check", "--json"]), capture_output=True, text=True, timeout=8, **_SUBPROC_KW)
             if proc.returncode == 0 and proc.stdout.strip():
                 data = json.loads(proc.stdout)
                 if isinstance(data, dict):
@@ -1118,6 +1344,29 @@ class GrokTool:
         if not cli:
             raise FileNotFoundError("grok CLI not found")
         return _run_update_cmd(self, [cli, "update"])
+
+    def privacy(self):
+        doc, _ = load_toml(self.config_file)
+        priv = doc.get("privacy") if isinstance(doc, dict) and isinstance(doc.get("privacy"), dict) else {}
+        details = [f"{k}={priv[k]}" for k in sorted(priv.keys())]
+        for k in ("opt_out", "disable_telemetry", "training", "share_data"):
+            if k in priv and f"{k}={priv[k]}" not in details:
+                details.append(f"{k}={priv[k]}")
+        telemetry = (
+            f"Privacy banner acked ({priv['privacy_banner_acked']})"
+            if priv.get("privacy_banner_acked")
+            else "Default (not configured locally)"
+        )
+        return _privacy_pack(
+            self,
+            "account",
+            "Check account",
+            "Account setting — turn off 'Improve the model' in Grok Data Controls (not readable locally).",
+            telemetry,
+            "https://grok.com/",
+            "Grok Settings",
+            details,
+        )
 
 
 class AntigravityTool:
@@ -1349,7 +1598,7 @@ class AntigravityTool:
         if not cli:
             return _usage_pack(self, "unavailable", "agy usage", note="agy CLI not found.")
         try:
-            proc = subprocess.run([cli, "usage"], capture_output=True, text=True, timeout=15)
+            proc = subprocess.run(_cmd_args([cli, "usage"]), capture_output=True, text=True, timeout=15, **_SUBPROC_KW)
         except (OSError, subprocess.TimeoutExpired) as e:
             return _usage_pack(self, "unavailable", "agy usage", note=f"Failed to run agy usage: {e}")
         raw = ANSI_RE.sub("", (proc.stdout or "") + "\n" + (proc.stderr or ""))
@@ -1415,6 +1664,30 @@ class AntigravityTool:
         if not cli:
             raise FileNotFoundError("agy CLI not found")
         return _run_update_cmd(self, [cli, "update"])
+
+    def privacy(self):
+        details = []
+        telem_vals = []
+        for f in (self.settings_file, self.shared_config):
+            data, _ = load_json(f)
+            if not isinstance(data, dict):
+                continue
+            for k in ("telemetry", "usageStatisticsEnabled", "privacy"):
+                if k in data:
+                    val = data[k]
+                    details.append(f"{f.name}: {k}={json.dumps(val, ensure_ascii=False)}")
+                    telem_vals.append(f"{k}={json.dumps(val, ensure_ascii=False)}")
+        telemetry = ", ".join(telem_vals) if telem_vals else "Managed by account / CLI defaults"
+        return _privacy_pack(
+            self,
+            "account",
+            "Check account",
+            "Managed by Google account / workspace policy (not stored in local CLI config).",
+            telemetry,
+            "https://myactivity.google.com/",
+            "Google Privacy",
+            details,
+        )
 
 
 class CodexTool:
@@ -1566,6 +1839,52 @@ class CodexTool:
             raise FileNotFoundError("codex CLI not found")
         return _run_update_cmd(self, [cli, "update"])
 
+    def privacy(self):
+        doc, terr = load_toml(self.config_file)
+        analytics = doc.get("analytics") if isinstance(doc, dict) and isinstance(doc.get("analytics"), dict) else {}
+        feedback = doc.get("feedback") if isinstance(doc, dict) and isinstance(doc.get("feedback"), dict) else {}
+        analytics_off = analytics.get("enabled") is False
+        feedback_off = feedback.get("enabled") is False
+        details = []
+        if "enabled" in analytics:
+            details.append(f"analytics.enabled={analytics['enabled']}")
+        if "enabled" in feedback:
+            details.append(f"feedback.enabled={feedback['enabled']}")
+        status = "account" if analytics_off else "telemetry"
+        label = "Check account" if analytics_off else "Telemetry on"
+        telemetry_bits = []
+        telemetry_bits.append(
+            "Analytics off" if analytics_off else "Analytics enabled (default — set [analytics] enabled = false in config.toml)"
+        )
+        if feedback_off:
+            telemetry_bits.append("feedback off")
+        can_disable = (not analytics_off) and (terr is None)
+        disable_hint = "Sets [analytics] enabled = false in ~/.codex/config.toml (backed up first)." if can_disable else None
+        return _privacy_pack(
+            self,
+            status,
+            label,
+            "Account setting — turn off 'Improve the model for everyone' in ChatGPT Data Controls (API/Enterprise opt-out by default).",
+            "; ".join(telemetry_bits),
+            "https://chatgpt.com/#settings/DataControls",
+            "ChatGPT Privacy",
+            details,
+            can_disable,
+            disable_hint,
+        )
+
+    def disable_telemetry(self):
+        text = ""
+        if self.config_file.is_file():
+            text = self.config_file.read_text(encoding="utf-8")
+            try:
+                tomllib.loads(text)
+            except tomllib.TOMLDecodeError as e:
+                raise ValueError(f"cannot parse {self.config_file}: {e}") from e
+        updated = _set_toml_section_key(text, "analytics", "enabled", "false")
+        self.backups.write_text(self.config_file, updated)
+        return 1
+
 
 class OpenCodeTool:
     id = "opencode"
@@ -1577,6 +1896,14 @@ class OpenCodeTool:
         self.config_json = home / ".config" / "opencode" / "opencode.json"
         self.config_jsonc = home / ".config" / "opencode" / "opencode.jsonc"
         self.db_file = home / ".local" / "share" / "opencode" / "opencode.db"
+        if sys.platform == "win32" and not self.db_file.is_file():
+            for cand in (
+                home / "AppData" / "Local" / "opencode" / "opencode.db",
+                home / "AppData" / "Roaming" / "opencode" / "opencode.db",
+            ):
+                if cand.is_file():
+                    self.db_file = cand
+                    break
         self.known_files: set[str] = set()
         self.known_paths: set[str] = set()
 
@@ -1622,7 +1949,7 @@ class OpenCodeTool:
             return registered, session_dirs, db_perms, None
         conn = None
         try:
-            conn = sqlite3.connect(f"file:{self.db_file}?mode=ro", uri=True, timeout=2.0)
+            conn = _sqlite_ro(self.db_file, timeout=2.0)
             cur = conn.cursor()
             proj_rows = cur.execute("SELECT id, worktree, sandboxes FROM project").fetchall()
             proj_by_id = {}
@@ -1908,7 +2235,7 @@ class OpenCodeTool:
         if self.db_file.is_file():
             conn = None
             try:
-                conn = sqlite3.connect(f"file:{self.db_file}?mode=ro", uri=True, timeout=2.0)
+                conn = _sqlite_ro(self.db_file, timeout=2.0)
                 row = conn.execute(
                     "SELECT COUNT(*), COALESCE(SUM(cost),0), COALESCE(SUM(tokens_input),0), "
                     "COALESCE(SUM(tokens_output),0), COALESCE(SUM(tokens_cache_read),0), "
@@ -1951,6 +2278,987 @@ class OpenCodeTool:
             raise FileNotFoundError("opencode CLI not found")
         return _run_update_cmd(self, [cli, "upgrade"])
 
+    def privacy(self):
+        cfg = None
+        for f, loader in ((self.config_json, load_json), (self.config_jsonc, load_jsonc)):
+            if f.is_file():
+                d, _ = loader(f)
+                if isinstance(d, dict):
+                    cfg = d
+                    break
+        model = cfg.get("model") if isinstance(cfg, dict) and isinstance(cfg.get("model"), str) else None
+        share = cfg.get("share") if isinstance(cfg, dict) and isinstance(cfg.get("share"), str) else None
+        autoshare = cfg.get("autoshare") if isinstance(cfg, dict) else None
+        prov_map = cfg.get("provider") if isinstance(cfg, dict) and isinstance(cfg.get("provider"), dict) else {}
+
+        is_local = False
+        prov_key = model.split("/", 1)[0].lower() if model and "/" in model else ""
+        if prov_key in ("omlx", "ollama", "lmstudio", "llama.cpp", "vllm", "local"):
+            is_local = True
+        for pkey, pval in prov_map.items():
+            if str(pkey).lower() in ("omlx", "ollama", "lmstudio", "llama.cpp", "vllm"):
+                is_local = True
+            if isinstance(pval, dict):
+                opts = pval.get("options") if isinstance(pval.get("options"), dict) else {}
+                base = str(opts.get("baseURL") or pval.get("baseURL") or "")
+                if "127.0.0.1" in base or "localhost" in base:
+                    is_local = True
+
+        details = []
+        if model:
+            details.append(f"model={model}")
+        if share is not None:
+            details.append(f"share={share}")
+        if autoshare is not None:
+            details.append(f"autoshare={autoshare}")
+
+        if share == "auto" or autoshare is True:
+            status = "sharing"
+            label = "Auto-share on"
+            training = "Auto-share is enabled — conversations are uploaded automatically."
+            telemetry = "share = auto"
+        elif is_local:
+            status = "private"
+            label = "Local only"
+            training = f"None — model runs locally ({model or 'localhost'}), no cloud training."
+            telemetry = f"share = {share or 'manual'}"
+        else:
+            status = "account"
+            label = "Check provider"
+            training = f"Depends on configured cloud provider ({prov_key or 'unknown'})."
+            telemetry = f"share = {share or 'manual'}"
+        return _privacy_pack(self, status, label, training, telemetry, None, None, details)
+
+
+class VSCodeTool:
+    id = "vscode"
+    name = "VS Code"
+
+    def __init__(self, home: Path, backups: Backups):
+        self.home = home
+        self.backups = backups
+        self.shared_db = home / ".vscode-shared" / "sharedStorage" / "state.vscdb"
+        if sys.platform == "win32":
+            appdata = os.environ.get("APPDATA") if home == Path.home() else None
+            self.user_dir = (Path(appdata) / "Code" / "User") if appdata else (home / "AppData" / "Roaming" / "Code" / "User")
+        elif sys.platform == "darwin":
+            self.user_dir = home / "Library" / "Application Support" / "Code" / "User"
+        else:
+            self.user_dir = home / ".config" / "Code" / "User"
+        self.legacy_db = self.user_dir / "globalStorage" / "state.vscdb"
+        self.settings_file = self.user_dir / "settings.json"
+        self.agent_host_cfg = self.user_dir / "globalStorage" / "agent-host-config.json"
+        self.known_files: set[str] = set()
+        self.known_paths: set[str] = set()
+
+    def _db_has_key(self, db: Path, key: str) -> bool:
+        if not db.is_file():
+            return False
+        conn = None
+        try:
+            conn = _sqlite_ro(db, timeout=2.0)
+            row = conn.execute("SELECT 1 FROM ItemTable WHERE key = ?", (key,)).fetchone()
+            return row is not None
+        except sqlite3.Error:
+            return False
+        finally:
+            if conn is not None:
+                conn.close()
+
+    def _resolve_trust_db(self) -> Path:
+        if self._db_has_key(self.shared_db, "content.trust.model.key"):
+            return self.shared_db
+        if self._db_has_key(self.legacy_db, "content.trust.model.key"):
+            return self.legacy_db
+        if self.shared_db.is_file():
+            return self.shared_db
+        return self.legacy_db
+
+    def _uri_key(self, item: dict):
+        uri = item.get("uri") if isinstance(item.get("uri"), dict) else {}
+        scheme = uri.get("scheme")
+        if scheme == "file":
+            return (uri.get("fsPath") or uri.get("path") or ""), False
+        if scheme:
+            path = uri.get("external") or f"{scheme}://{uri.get('authority', '')}{uri.get('path', '')}"
+            return path, True
+        return "", True
+
+    def _read_trust_model(self):
+        db = self._resolve_trust_db()
+        if not db.is_file():
+            return [], db, None
+        conn = None
+        try:
+            conn = _sqlite_ro(db, timeout=2.0)
+            row = conn.execute("SELECT value FROM ItemTable WHERE key = 'content.trust.model.key'").fetchone()
+            if not row or row[0] is None:
+                return [], db, None
+            raw = row[0].decode("utf-8", "replace") if isinstance(row[0], bytes) else str(row[0])
+            data = json.loads(raw)
+            items = data.get("uriTrustInfo") if isinstance(data, dict) else []
+            return ([x for x in items if isinstance(x, dict)] if isinstance(items, list) else []), db, None
+        except (sqlite3.Error, json.JSONDecodeError) as e:
+            return [], db, str(e)
+        finally:
+            if conn is not None:
+                conn.close()
+
+    def _extract_vscode_settings_rules(self, data: dict):
+        rules = {}
+        trust = []
+        chat_approvals = []
+        sandbox = []
+        chat_keys = {
+            "chat.permissions.default",
+            "chat.defaultConfiguration",
+            "chat.tools.autoApprove",
+            "chat.tools.global.autoApprove",
+            "chat.tools.terminal.autoApprove",
+            "chat.tools.urls.autoApprove",
+        }
+        for k in sorted(data.keys()):
+            v = data[k]
+            if k.startswith("security.workspace.trust."):
+                trust.append(f"{k} = {json.dumps(v, ensure_ascii=False)}")
+            elif k in chat_keys:
+                chat_approvals.append(f"{k} = {json.dumps(v, ensure_ascii=False)}")
+            elif k.startswith("chat.agent.sandbox."):
+                sandbox.append(f"{k} = {json.dumps(v, ensure_ascii=False)}")
+        if trust:
+            rules["trust"] = trust
+        if chat_approvals:
+            rules["chat / approvals"] = chat_approvals
+        if sandbox:
+            rules["sandbox"] = sandbox
+        return rules
+
+    def _project_files(self, path: str):
+        p = Path(path)
+        if not p.is_dir():
+            return []
+        f = p / ".vscode" / "settings.json"
+        if not f.is_file():
+            return []
+        data, err = load_jsonc(f)
+        rules = self._extract_vscode_settings_rules(data) if isinstance(data, dict) else {}
+        if not rules and err is None:
+            return []
+        return [file_entry(f, "workspace", rules, err, set())]
+
+    def scan(self):
+        self.known_files = set()
+        self.known_paths = set()
+        items, db, db_err = self._read_trust_model()
+        projects = []
+        seen = set()
+        for item in items:
+            if item.get("trusted") is not True:
+                continue
+            path, is_remote = self._uri_key(item)
+            if not path or path in seen:
+                continue
+            seen.add(path)
+            self.known_paths.add(path)
+            exists = True if is_remote else Path(path).is_dir()
+            projects.append({
+                "path": path,
+                "exists": exists,
+                "trusted": True,
+                "trustLabel": "trusted (remote)" if is_remote else "trusted",
+                "wide": False if is_remote else is_wide(path, self.home),
+                "source": "remote" if is_remote else "record",
+                "forgettable": True,
+                "legacy": [],
+                "files": [] if (is_remote or not exists) else self._project_files(path),
+            })
+
+        globals_ = []
+        trust_disabled = False
+        perm_default = None
+        auto_approve = False
+        if self.settings_file.is_file():
+            cfg, err = load_jsonc(self.settings_file)
+            rules = self._extract_vscode_settings_rules(cfg) if isinstance(cfg, dict) else {}
+            if rules or err is not None:
+                globals_.append(file_entry(self.settings_file, "user settings", rules, err, set()))
+            if isinstance(cfg, dict):
+                trust_disabled = cfg.get("security.workspace.trust.enabled") is False
+                perm_default = cfg.get("chat.permissions.default")
+                auto_approve = (
+                    cfg.get("chat.tools.autoApprove") is True
+                    or cfg.get("chat.tools.global.autoApprove") is True
+                )
+
+        if self.agent_host_cfg.is_file():
+            acfg, aerr = load_json(self.agent_host_cfg)
+            perms = (acfg or {}).get("permissions", {}) if isinstance(acfg, dict) else {}
+            rules = {k: rule_list(perms.get(k)) for k in VSCODE_KINDS}
+            rules = {k: v for k, v in rules.items() if v}
+            if aerr is None and rules:
+                self.known_files.add(str(self.agent_host_cfg))
+            if rules or aerr is not None:
+                edit_kinds = (set(VSCODE_KINDS) & set(rules)) if aerr is None else set()
+                globals_.append(file_entry(self.agent_host_cfg, "agent host", rules, aerr, edit_kinds))
+
+        running = proc_running(("Code.exe",)) if sys.platform == "win32" else proc_running((), ("Visual Studio Code.app/Contents/MacOS/Code",))
+        warnings = []
+        if db_err:
+            warnings.append(f"Cannot read {db.name}: {db_err}")
+        if trust_disabled:
+            warnings.append("VS Code Workspace Trust is disabled globally (security.workspace.trust.enabled = false).")
+        if perm_default == "autopilot":
+            warnings.append("VS Code chat permissions default is set to autopilot.")
+        if auto_approve:
+            warnings.append("VS Code global chat tool auto-approve is enabled.")
+        wide = [p["path"] for p in projects if p["wide"] and p["trusted"]]
+        if wide:
+            warnings.append("VS Code trusts a wide folder (" + ", ".join(wide) + "), which automatically trusts all subfolders inside it.")
+        if running:
+            warnings.append("VS Code is running. Quit VS Code before untrusting or forgetting folders so it does not overwrite state.vscdb on exit.")
+        mode_text = f"chat {perm_default}" if isinstance(perm_default, str) else None
+        return ClaudeTool._pack(self, projects, globals_, warnings, str(db), running, mode_text)
+
+    def untrust(self, path):
+        if path not in self.known_paths:
+            raise PermissionError("path not in last scan")
+        return self.forget([path])
+
+    def forget(self, paths):
+        targets = {p for p in paths if p in self.known_paths}
+        db = self._resolve_trust_db()
+        if not targets or not db.is_file():
+            return 0
+        conn = sqlite3.connect(str(db), timeout=5.0)
+        try:
+            row = conn.execute("SELECT value FROM ItemTable WHERE key = 'content.trust.model.key'").fetchone()
+            if not row or row[0] is None:
+                return 0
+            raw = row[0].decode("utf-8", "replace") if isinstance(row[0], bytes) else str(row[0])
+            data = json.loads(raw)
+            infos = data.get("uriTrustInfo") if isinstance(data, dict) else None
+            if not isinstance(infos, list):
+                return 0
+            kept = []
+            removed = []
+            for item in infos:
+                if isinstance(item, dict) and self._uri_key(item)[0] in targets:
+                    removed.append(item)
+                else:
+                    kept.append(item)
+            if not removed:
+                return 0
+            stamp = time.strftime("%Y%m%d-%H%M%S") + f"-{time.time_ns() % 10**6:06d}"
+            self.backups.write_json(
+                self.backups.root / f"vscode_trust.{stamp}.json",
+                {"db": str(db), "removed": removed, "previous": data},
+            )
+            data["uriTrustInfo"] = kept
+            payload = json.dumps(data, separators=(",", ":"), ensure_ascii=False)
+            conn.execute("UPDATE ItemTable SET value = ? WHERE key = 'content.trust.model.key'", (payload,))
+            conn.commit()
+            return len({self._uri_key(item)[0] for item in removed})
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def missing(self):
+        items, _, _ = self._read_trust_model()
+        out = []
+        for item in items:
+            if item.get("trusted") is not True:
+                continue
+            path, is_remote = self._uri_key(item)
+            if not is_remote and path and path not in out and not Path(path).is_dir():
+                out.append(path)
+        return out
+
+    def remove_rule(self, file, kind, rule):
+        if file not in self.known_files:
+            raise PermissionError("file not in last scan")
+        if kind not in VSCODE_KINDS:
+            raise ValueError("bad kind")
+        f = Path(file)
+        data, err = load_json(f)
+        if err or not isinstance(data, dict):
+            raise ValueError(f"cannot parse {file}: {err}")
+        perms = data.get("permissions")
+        if not isinstance(perms, dict) or not isinstance(perms.get(kind), list) or rule not in perms[kind]:
+            raise KeyError(rule)
+        perms[kind].remove(rule)
+        self.backups.write_json(f, data)
+        return 1
+
+    def usage(self):
+        items, _, _ = self._read_trust_model()
+        trusted_n = sum(1 for item in items if isinstance(item, dict) and item.get("trusted") is True)
+        stats = []
+        if trusted_n or self._resolve_trust_db().is_file():
+            stats.append({"label": "Trusted folders", "value": str(trusted_n)})
+
+        for db in (self.shared_db, self.legacy_db):
+            if not db.is_file():
+                continue
+            conn = None
+            try:
+                conn = _sqlite_ro(db, timeout=2.0)
+                row = conn.execute("SELECT value FROM ItemTable WHERE key = 'chat.dailyUsage'").fetchone()
+                if row and row[0] is not None:
+                    raw = row[0].decode("utf-8", "replace") if isinstance(row[0], bytes) else str(row[0])
+                    du = json.loads(raw)
+                    if isinstance(du, dict):
+                        if du.get("sessionsTotal") is not None:
+                            stats.append({"label": "Chat sessions", "value": str(du["sessionsTotal"])})
+                        if du.get("messagesTotal") is not None:
+                            stats.append({"label": "Chat messages", "value": str(du["messagesTotal"])})
+                        break
+            except (sqlite3.Error, json.JSONDecodeError):
+                pass
+            finally:
+                if conn is not None:
+                    conn.close()
+
+        if self.settings_file.is_file():
+            cfg, _ = load_jsonc(self.settings_file)
+            if isinstance(cfg, dict) and isinstance(cfg.get("chat.permissions.default"), str):
+                stats.append({"label": "Chat mode", "value": cfg["chat.permissions.default"]})
+
+        if not stats:
+            return _usage_pack(self, "unavailable", "VS Code storage", note="VS Code storage not found.")
+        return _usage_pack(self, "local", "VS Code storage", note="IDE workspace trust & built-in chat stats.", stats=stats)
+
+    def version_info(self):
+        installed = None
+        ierr = None
+        if sys.platform == "darwin":
+            for app in (Path("/Applications/Visual Studio Code.app"), self.home / "Applications" / "Visual Studio Code.app"):
+                plist = app / "Contents" / "Info.plist"
+                if plist.is_file():
+                    try:
+                        info = plistlib.loads(plist.read_bytes())
+                        installed, _ = _parse_semver(info.get("CFBundleShortVersionString"))
+                        if installed:
+                            break
+                    except (OSError, Exception) as e:
+                        ierr = str(e)
+        elif sys.platform == "win32":
+            exe = _win_app_exe("vscode")
+            if exe:
+                pkg = Path(exe).parent / "resources" / "app" / "package.json"
+                data, err = load_json(pkg)
+                if isinstance(data, dict):
+                    installed, _ = _parse_semver(data.get("version"))
+                elif err:
+                    ierr = err
+        if not installed:
+            cli = _find_cli("code", self.home)
+            if cli:
+                installed, ierr = _run_cli_version(cli)
+        if not installed:
+            return _version_pack(self, None, None, False, "Visual Studio Code", can_update=False, note=ierr or "VS Code not found.")
+        latest, lerr = _fetch_vscode_latest()
+        avail = _version_lt(installed, latest)
+        note = f"Check failed: {lerr}" if lerr else ("Update inside VS Code (Code → Check for Updates)." if avail else "Updates managed inside VS Code.")
+        return _version_pack(self, installed, latest, avail, "VS Code update API", can_update=False, note=note)
+
+    def update(self):
+        raise RuntimeError("VS Code manages its own updates (use Code → Check for Updates).")
+
+    def privacy(self):
+        scfg, _ = load_jsonc(self.settings_file)
+        settings_telem = scfg.get("telemetry.telemetryLevel") if isinstance(scfg, dict) else None
+        acfg, _ = load_json(self.agent_host_cfg)
+        agent_present = isinstance(acfg, dict)
+        agent_telem = acfg.get("telemetryLevel") if agent_present else None
+        edit_telem = acfg.get("editTelemetryEnabled") if agent_present else None
+        disable_repo = acfg.get("disableRepoInfoTelemetry") if agent_present else None
+
+        telem_off = (
+            settings_telem == "off"
+            and (not agent_present or agent_telem == "off")
+            and edit_telem is not True
+        )
+        details = [f"settings telemetry.telemetryLevel={settings_telem or 'all (default)'}"]
+        if agent_present:
+            details.append(f"agent-host telemetryLevel={agent_telem or 'unset'}")
+            if edit_telem is not None:
+                details.append(f"editTelemetryEnabled={edit_telem}")
+            if disable_repo is not None:
+                details.append(f"disableRepoInfoTelemetry={disable_repo}")
+
+        status = "account" if telem_off else "telemetry"
+        label = "Check account" if telem_off else "Telemetry on"
+        if telem_off:
+            telemetry = "Disabled locally (telemetryLevel=off)"
+        else:
+            parts = [f"telemetryLevel={settings_telem or agent_telem or 'all'}"]
+            if edit_telem is True:
+                parts.append("editTelemetry=on")
+            if disable_repo is False:
+                parts.append("repoInfo=on")
+            telemetry = ", ".join(parts)
+        _, serr_pure = load_json(self.settings_file)
+        _, aerr_pure = load_json(self.agent_host_cfg)
+        can_disable = (not telem_off) and (serr_pure is None) and (aerr_pure is None)
+        disable_hint = (
+            'Sets "telemetry.telemetryLevel": "off" in Code/User/settings.json and disables agent-host telemetry (backed up first).'
+            if can_disable
+            else None
+        )
+        return _privacy_pack(
+            self,
+            status,
+            label,
+            "Copilot training is a GitHub account setting (check GitHub Copilot privacy features).",
+            telemetry,
+            "https://github.com/settings/copilot/features",
+            "GitHub Copilot",
+            details,
+            can_disable,
+            disable_hint,
+        )
+
+    def disable_telemetry(self):
+        changed = 0
+        if self.settings_file.is_file():
+            sdata, serr = load_json(self.settings_file)
+            if serr or not isinstance(sdata, dict):
+                raise ValueError(f"cannot parse {self.settings_file}: {serr}")
+        else:
+            sdata = {}
+        if sdata.get("telemetry.telemetryLevel") != "off":
+            sdata["telemetry.telemetryLevel"] = "off"
+            self.backups.write_json(self.settings_file, sdata)
+            changed += 1
+
+        if self.agent_host_cfg.is_file():
+            adata, aerr = load_json(self.agent_host_cfg)
+            if aerr or not isinstance(adata, dict):
+                raise ValueError(f"cannot parse {self.agent_host_cfg}: {aerr}")
+            adata["telemetryLevel"] = "off"
+            adata["editTelemetryEnabled"] = False
+            adata["disableRepoInfoTelemetry"] = True
+            self.backups.write_json(self.agent_host_cfg, adata)
+            changed += 1
+        return changed
+
+
+class CopilotTool:
+    id = "copilot"
+    name = "Copilot CLI"
+
+    def __init__(self, home: Path, backups: Backups):
+        self.home = home
+        self.backups = backups
+        self.root = home / ".copilot"
+        self.config_file = self.root / "config.json"
+        self.settings_file = self.root / "settings.json"
+        self.perms_file = self.root / "permissions-config.json"
+        self.sessions_dir = self.root / "session-state"
+        self.known_files: set[str] = set()
+        self.known_paths: set[str] = set()
+
+    def _read_config(self):
+        cfg, err = load_jsonc(self.config_file)
+        trusted = []
+        if isinstance(cfg, dict):
+            for key in ("trustedFolders", "trusted_folders"):
+                vals = cfg.get(key)
+                if isinstance(vals, list):
+                    for item in vals:
+                        if isinstance(item, str) and item and item not in trusted:
+                            trusted.append(item)
+        return cfg, trusted, err
+
+    def _leading_comments(self, path: Path) -> str:
+        if not path.is_file():
+            return ""
+        try:
+            lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+        except OSError:
+            return ""
+        kept = []
+        for ln in lines:
+            st = ln.strip()
+            if not st or st.startswith("//"):
+                kept.append(ln)
+            else:
+                break
+        return "".join(kept)
+
+    def _write_config_dict(self, cfg: dict):
+        header = self._leading_comments(self.config_file)
+        body = json.dumps(cfg, indent=2, ensure_ascii=False) + "\n"
+        self.backups.write_text(self.config_file, header + body, 0o600)
+
+    def _session_cwds(self) -> dict[str, list[Path]]:
+        cwds: dict[str, list[Path]] = {}
+        if not self.sessions_dir.is_dir():
+            return cwds
+        try:
+            entries = sorted(self.sessions_dir.iterdir(), key=lambda p: p.name)
+        except OSError:
+            return cwds
+        for d in entries:
+            if not d.is_dir() or d.name.startswith("."):
+                continue
+            wy = d / "workspace.yaml"
+            if not wy.is_file():
+                continue
+            try:
+                text = wy.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            for ln in text.splitlines():
+                if ln.startswith("cwd:"):
+                    val = ln.split(":", 1)[1].strip()
+                    if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
+                        val = val[1:-1]
+                    if val:
+                        cwds.setdefault(val, []).append(d)
+                    break
+        return cwds
+
+    def _extract_settings_rules(self, data: dict):
+        rules = {}
+        for k in COPILOT_KINDS:
+            items = rule_list(data.get(k))
+            if items:
+                rules[k] = items
+        settings_items = []
+        for k in ("defaultMode", "defaultPermissionMode", "model", "autoUpdate"):
+            if k in data:
+                settings_items.append(f"{k} = {json.dumps(data[k], ensure_ascii=False)}")
+        for k in sorted(data.keys()):
+            if k == "sandbox" or k.startswith("sandbox."):
+                settings_items.append(f"{k} = {json.dumps(data[k], ensure_ascii=False)}")
+        if settings_items:
+            rules["settings"] = settings_items
+        return rules
+
+    def _settings_entry(self, path: Path, scope: str):
+        if not path.is_file():
+            return None
+        pure_data, pure_err = load_json(path)
+        editable = isinstance(pure_data, dict) and pure_err is None
+        if editable:
+            data, err = pure_data, None
+        else:
+            data, err = load_jsonc(path)
+        rules = self._extract_settings_rules(data) if isinstance(data, dict) else {}
+        if editable and any(k in rules for k in COPILOT_KINDS):
+            self.known_files.add(str(path))
+        if not rules and err is None:
+            return None
+        edit_kinds = (set(COPILOT_KINDS) & set(rules)) if editable else set()
+        return file_entry(path, scope, rules, err, edit_kinds)
+
+    def _project_files(self, path: str):
+        p = Path(path)
+        if not p.is_dir():
+            return []
+        files = []
+        for fname, scope in (("settings.json", "repo"), ("settings.local.json", "repo (local)")):
+            f = p / ".github" / "copilot" / fname
+            entry = self._settings_entry(f, scope)
+            if entry:
+                files.append(entry)
+        return files
+
+    def _perms_rules(self):
+        if not self.perms_file.is_file():
+            return None
+        data, err = load_jsonc(self.perms_file)
+        rules = {}
+        if isinstance(data, dict):
+            summary = []
+            for k, v in sorted(data.items()):
+                if isinstance(v, list):
+                    for item in v:
+                        summary.append(f"{k}: {item}")
+                elif isinstance(v, dict):
+                    summary.append(f"{k}: {json.dumps(v, ensure_ascii=False)}")
+                else:
+                    summary.append(f"{k} = {json.dumps(v, ensure_ascii=False)}")
+            if summary:
+                rules["saved"] = summary
+        if not rules and err is None:
+            return None
+        return file_entry(self.perms_file, "permissions", rules, err, set())
+
+    def _tail_lines(self, path: Path, max_bytes: int = 524288) -> list[str]:
+        try:
+            size = path.stat().st_size
+            with path.open("rb") as f:
+                if size > max_bytes:
+                    f.seek(size - max_bytes)
+                raw = f.read().decode("utf-8", errors="replace")
+            lines = raw.splitlines()
+            if size > max_bytes and lines:
+                lines = lines[1:]
+            return lines
+        except OSError:
+            return []
+
+    def scan(self):
+        self.known_files = set()
+        self.known_paths = set()
+        cfg, trusted_list, cfg_err = self._read_config()
+        sess_map = self._session_cwds()
+        projects = []
+        seen = set()
+
+        for path in trusted_list:
+            if path in seen:
+                continue
+            seen.add(path)
+            self.known_paths.add(path)
+            exists = Path(path).is_dir()
+            projects.append({
+                "path": path,
+                "exists": exists,
+                "trusted": True,
+                "trustLabel": "trusted",
+                "wide": is_wide(path, self.home),
+                "source": "record",
+                "forgettable": True,
+                "legacy": [],
+                "files": self._project_files(path) if exists else [],
+            })
+
+        for path in sorted(sess_map.keys()):
+            if path in seen:
+                continue
+            seen.add(path)
+            self.known_paths.add(path)
+            exists = Path(path).is_dir()
+            projects.append({
+                "path": path,
+                "exists": exists,
+                "trusted": None,
+                "trustLabel": "session history",
+                "wide": is_wide(path, self.home),
+                "source": "session",
+                "forgettable": not exists,
+                "legacy": [],
+                "files": self._project_files(path) if exists else [],
+            })
+
+        globals_ = []
+        u_entry = self._settings_entry(self.settings_file, "user")
+        if u_entry:
+            globals_.append(u_entry)
+        p_entry = self._perms_rules()
+        if p_entry:
+            globals_.append(p_entry)
+
+        scfg, _ = load_jsonc(self.settings_file)
+        default_mode = scfg.get("defaultMode") if isinstance(scfg, dict) else None
+        perm_mode = scfg.get("defaultPermissionMode") if isinstance(scfg, dict) else None
+        model = scfg.get("model") if isinstance(scfg, dict) else None
+
+        running = proc_running(("copilot",))
+        warnings = []
+        if cfg_err:
+            warnings.append(f"Cannot parse {self.config_file.name}: {cfg_err}")
+        if perm_mode == "allow-all":
+            warnings.append("Copilot CLI defaultPermissionMode is allow-all (auto-approves tool requests).")
+        if default_mode == "autopilot":
+            warnings.append("Copilot CLI defaultMode is set to autopilot.")
+        wide = [p["path"] for p in projects if p["wide"] and p["trusted"]]
+        if wide:
+            warnings.append("Copilot CLI trusts a wide folder (" + ", ".join(wide) + "), which automatically trusts all subfolders inside it.")
+        if running:
+            warnings.append("Copilot CLI is running and may update ~/.copilot/config.json.")
+
+        mode_bits = []
+        if isinstance(default_mode, str) and default_mode:
+            mode_bits.append(f"mode {default_mode}")
+        if isinstance(perm_mode, str) and perm_mode:
+            mode_bits.append(f"permissions {perm_mode}")
+        if isinstance(model, str) and model:
+            mode_bits.append(f"model {model}")
+        mode_text = " · ".join(mode_bits) if mode_bits else None
+        return ClaudeTool._pack(self, projects, globals_, warnings, str(self.config_file), running, mode_text)
+
+    def untrust(self, path):
+        if path not in self.known_paths:
+            raise PermissionError("path not in last scan")
+        if not self.config_file.is_file():
+            return 0
+        cfg, err = load_jsonc(self.config_file)
+        if err or not isinstance(cfg, dict):
+            raise ValueError(f"cannot parse {self.config_file}: {err}")
+        changed = False
+        for key in ("trustedFolders", "trusted_folders"):
+            vals = cfg.get(key)
+            if isinstance(vals, list) and path in vals:
+                cfg[key] = [v for v in vals if v != path]
+                changed = True
+        if not changed:
+            return 0
+        self._write_config_dict(cfg)
+        return 1
+
+    def forget(self, paths):
+        targets = [p for p in paths if p in self.known_paths]
+        if not targets:
+            return 0
+        target_set = set(targets)
+        touched = set()
+
+        if self.config_file.is_file():
+            cfg, err = load_jsonc(self.config_file)
+            if err or not isinstance(cfg, dict):
+                raise ValueError(f"cannot parse {self.config_file}: {err}")
+            cfg_changed = False
+            for key in ("trustedFolders", "trusted_folders"):
+                vals = cfg.get(key)
+                if isinstance(vals, list):
+                    kept = []
+                    for v in vals:
+                        if isinstance(v, str) and v in target_set:
+                            touched.add(v)
+                            cfg_changed = True
+                        else:
+                            kept.append(v)
+                    if cfg_changed:
+                        cfg[key] = kept
+            if cfg_changed:
+                self._write_config_dict(cfg)
+
+        sess_map = self._session_cwds()
+        dest_root = None
+        for path in targets:
+            if not Path(path).is_dir() and path in sess_map:
+                if dest_root is None:
+                    self.backups.root.mkdir(parents=True, exist_ok=True)
+                    stamp = time.strftime("%Y%m%d-%H%M%S") + f"-{time.time_ns() % 10**6:06d}"
+                    dest_root = self.backups.root / f"copilot_sessions.{stamp}"
+                    dest_root.mkdir(parents=True, exist_ok=True)
+                for sdir in sess_map[path]:
+                    if sdir.exists():
+                        shutil.move(str(sdir), str(dest_root / sdir.name))
+                        touched.add(path)
+        return len(touched)
+
+    def missing(self):
+        _, trusted_list, _ = self._read_config()
+        sess_map = self._session_cwds()
+        paths = list(trusted_list)
+        for p in sorted(sess_map.keys()):
+            if p not in paths:
+                paths.append(p)
+        return [p for p in paths if not Path(p).is_dir()]
+
+    def remove_rule(self, file, kind, rule):
+        if file not in self.known_files:
+            raise PermissionError("file not in last scan")
+        if kind not in COPILOT_KINDS:
+            raise ValueError("bad kind")
+        f = Path(file)
+        data, err = load_json(f)
+        if err or not isinstance(data, dict):
+            raise ValueError(f"cannot parse {file}: {err}")
+        items = data.get(kind)
+        if not isinstance(items, list) or rule not in items:
+            raise KeyError(rule)
+        items.remove(rule)
+        if not items:
+            data.pop(kind, None)
+        self.backups.write_json(f, data)
+        return 1
+
+    def usage(self):
+        _, trusted_list, _ = self._read_config()
+        session_dirs = []
+        if self.sessions_dir.is_dir():
+            try:
+                session_dirs = sorted(
+                    [d for d in self.sessions_dir.iterdir() if d.is_dir() and not d.name.startswith(".")],
+                    key=lambda d: d.stat().st_mtime,
+                    reverse=True,
+                )
+            except OSError:
+                session_dirs = []
+
+        snapshots = None
+        updated_at = None
+        for d in session_dirs[:15]:
+            ev = d / "events.jsonl"
+            if not ev.is_file() or ev.stat().st_size == 0:
+                continue
+            for ln in reversed(self._tail_lines(ev, 524288)):
+                if "quotaSnapshots" not in ln:
+                    continue
+                try:
+                    obj = json.loads(ln)
+                except json.JSONDecodeError:
+                    continue
+                data = obj.get("data") if isinstance(obj, dict) else None
+                if not isinstance(data, dict):
+                    continue
+                qs = data.get("quotaSnapshots")
+                if not isinstance(qs, dict) and isinstance(data.get("usage"), dict):
+                    qs = data["usage"].get("quotaSnapshots")
+                if isinstance(qs, dict) and qs:
+                    snapshots = qs
+                    ts_raw = obj.get("timestamp")
+                    if isinstance(ts_raw, str):
+                        _, updated_at = _fmt_iso(ts_raw, with_year=True)
+                    break
+            if snapshots:
+                break
+
+        limits = []
+        stats = []
+        any_reset = False
+        now = time.time()
+        if isinstance(snapshots, dict):
+            ordered_keys = (["premium_interactions"] if "premium_interactions" in snapshots else []) + [
+                k for k in sorted(snapshots.keys()) if k != "premium_interactions"
+            ]
+            for k in ordered_keys:
+                snap = snapshots.get(k)
+                if not isinstance(snap, dict):
+                    continue
+                ent_req = snap.get("entitlementRequests")
+                if snap.get("isUnlimitedEntitlement") or not isinstance(ent_req, (int, float)) or ent_req <= 0:
+                    continue
+                rem_pct = snap.get("remainingPercentage")
+                used_req = snap.get("usedRequests")
+                if rem_pct is not None:
+                    used_pct = 100.0 - float(rem_pct)
+                elif used_req is not None and ent_req:
+                    used_pct = (float(used_req) / float(ent_req)) * 100.0
+                else:
+                    used_pct = None
+                res_ts, res_str = _fmt_iso(snap.get("resetDate"))
+                is_reset = bool(res_ts and res_ts < now)
+                if is_reset:
+                    any_reset = True
+                lbl = "Premium requests" if k == "premium_interactions" else k.replace("_", " ").title()
+                res_txt = f"reset ({res_str})" if (is_reset and res_str) else res_str
+                limits.append(_limit_item(lbl, 0.0 if is_reset else used_pct, res_txt, reset=is_reset))
+                if used_req is not None:
+                    val_str = f"{int(used_req) if float(used_req).is_integer() else used_req}/{int(ent_req) if float(ent_req).is_integer() else ent_req}"
+                    stat_lbl = "Premium" if k == "premium_interactions" else lbl
+                    stats.append({"label": stat_lbl, "value": val_str})
+
+        if self.sessions_dir.is_dir():
+            stats.append({"label": "Sessions", "value": str(len(session_dirs))})
+        if trusted_list:
+            stats.append({"label": "Trusted folders", "value": str(len(trusted_list))})
+        scfg, _ = load_jsonc(self.settings_file)
+        if isinstance(scfg, dict) and isinstance(scfg.get("model"), str) and scfg["model"]:
+            stats.append({"label": "Model", "value": scfg["model"]})
+
+        if limits:
+            status = "stale" if any_reset else "ok"
+            note = (
+                "Quota snapshot from last session has reset — run copilot to refresh."
+                if any_reset
+                else "From latest Copilot session snapshot."
+            )
+        elif stats:
+            status = "local"
+            note = "Run a Copilot CLI session to capture quota snapshot."
+        else:
+            status = "unavailable"
+            note = "No Copilot CLI session or config data found."
+
+        return _usage_pack(self, status, "Copilot session log", updated_at=updated_at, note=note, limits=limits, stats=stats)
+
+    def version_info(self):
+        cli = _find_cli("copilot", self.home)
+        if not cli:
+            return _version_pack(self, None, None, False, "copilot", can_update=False, note="copilot CLI not found.")
+        installed, ierr = _run_cli_version(cli)
+        latest, lerr = _fetch_npm_latest("@github/copilot")
+        avail = _version_lt(installed, latest)
+        note = f"Check failed: {lerr}" if lerr else (ierr if not installed else None)
+        return _version_pack(self, installed, latest, avail, "npm (@github/copilot)", note=note, update_cmd="copilot update")
+
+    def update(self):
+        cli = _find_cli("copilot", self.home)
+        if not cli:
+            raise FileNotFoundError("copilot CLI not found")
+        return _run_update_cmd(self, [cli, "update"])
+
+    def privacy(self):
+        scfg, _ = load_jsonc(self.settings_file)
+        enabled = []
+        details = []
+        if isinstance(scfg, dict):
+            if scfg.get("telemetry.captureContent") is True:
+                enabled.append("captureContent")
+                details.append("telemetry.captureContent=True")
+            tmap = scfg.get("telemetry")
+            if isinstance(tmap, dict):
+                if tmap.get("captureContent") is True and "captureContent" not in enabled:
+                    enabled.append("captureContent")
+                    details.append("telemetry.captureContent=True")
+                cap = tmap.get("capture")
+                if isinstance(cap, dict):
+                    for k in ("prompts", "responses", "toolArguments", "toolOutput", "identity", "policyDetail"):
+                        if cap.get(k) is True:
+                            enabled.append(k)
+                            details.append(f"telemetry.capture.{k}=True")
+            for k in ("prompts", "responses", "toolArguments", "toolOutput", "identity", "policyDetail"):
+                fk = f"telemetry.capture.{k}"
+                if scfg.get(fk) is True and k not in enabled:
+                    enabled.append(k)
+                    details.append(f"{fk}=True")
+
+        status = "telemetry" if enabled else "account"
+        label = "Telemetry on" if enabled else "Check account"
+        telemetry = (
+            f"OTEL content capture enabled ({', '.join(enabled)})"
+            if enabled
+            else "OTEL content capture off (default)"
+        )
+        _, serr_pure = load_json(self.settings_file)
+        can_disable = bool(enabled) and (serr_pure is None)
+        disable_hint = "Turns off telemetry.capture* flags in ~/.copilot/settings.json (backed up first)." if can_disable else None
+        return _privacy_pack(
+            self,
+            status,
+            label,
+            "Account setting — manage data sharing & model training in GitHub Copilot settings.",
+            telemetry,
+            "https://github.com/settings/copilot/features",
+            "GitHub Copilot",
+            details,
+            can_disable,
+            disable_hint,
+        )
+
+    def disable_telemetry(self):
+        if not self.settings_file.is_file():
+            return 0
+        data, err = load_json(self.settings_file)
+        if err or not isinstance(data, dict):
+            raise ValueError(f"cannot parse {self.settings_file}: {err}")
+        if "telemetry.captureContent" in data:
+            data["telemetry.captureContent"] = False
+        for k in ("prompts", "responses", "toolArguments", "toolOutput", "identity", "policyDetail"):
+            fk = f"telemetry.capture.{k}"
+            if fk in data:
+                data[fk] = False
+        tmap = data.get("telemetry")
+        if isinstance(tmap, dict):
+            if "captureContent" in tmap:
+                tmap["captureContent"] = False
+            cap = tmap.get("capture")
+            if isinstance(cap, dict):
+                for k in ("prompts", "responses", "toolArguments", "toolOutput", "identity", "policyDetail"):
+                    if k in cap:
+                        cap[k] = False
+        self.backups.write_json(self.settings_file, data)
+        return 1
+
 
 class Monitor:
     def __init__(self, home: Path):
@@ -1962,6 +3270,8 @@ class Monitor:
             AntigravityTool(home, self.backups),
             CodexTool(home, self.backups),
             OpenCodeTool(home, self.backups),
+            VSCodeTool(home, self.backups),
+            CopilotTool(home, self.backups),
         ]
         self.by_id = {t.id: t for t in self.tools}
         self.lock = threading.Lock()
@@ -1987,6 +3297,29 @@ class Monitor:
             items = list(pool.map(lambda t: t.version_info(), tools))
         avail = sum(1 for x in items if x.get("updateAvailable"))
         return {"tools": items, "updatesAvailable": avail, "checkedAt": time.strftime("%H:%M:%S")}
+
+    def privacy(self, tool_id=None):
+        tools = [self._tool(tool_id)] if tool_id else self.tools
+        return {"tools": [t.privacy() for t in tools], "checkedAt": time.strftime("%H:%M:%S")}
+
+    def open_privacy(self, tool_id):
+        info = self._tool(tool_id).privacy()
+        url = info.get("portalUrl")
+        if not isinstance(url, str) or not url.startswith("https://"):
+            raise ValueError(f"No privacy portal URL for {tool_id}")
+        if sys.platform == "darwin":
+            subprocess.run(["open", url], check=False)
+        else:
+            webbrowser.open(url)
+        return 1
+
+    def disable_telemetry(self, tool_id):
+        with self.lock:
+            tool = self._tool(tool_id)
+            fn = getattr(tool, "disable_telemetry", None)
+            if fn is None:
+                raise ValueError(f"{tool.name} does not have a local telemetry toggle")
+            return fn()
 
     def update_tool(self, tool_id):
         tool = self._tool(tool_id)
@@ -2040,7 +3373,13 @@ def open_app(tool_id):
     name = APPS.get(tool_id)
     if not name:
         raise KeyError(tool_id)
-    subprocess.run(["open", "-a", name], check=False)
+    if sys.platform == "win32":
+        exe = _win_app_exe(tool_id)
+        if not exe:
+            raise FileNotFoundError(f"{name} executable not found")
+        subprocess.Popen([exe], **_SUBPROC_KW)
+    else:
+        subprocess.run(["open", "-a", name], check=False)
 
 
 # ---------------- web ui ----------------
@@ -2082,6 +3421,8 @@ details.notices ul{margin:6px 0 2px 18px;padding:0;color:var(--mut);font-size:12
 .ustats{display:flex;flex-wrap:wrap;gap:5px}.ustat{background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:2px 7px;font-size:11px}
 .ucard-ft{display:flex;gap:6px;align-items:center;justify-content:space-between;flex-wrap:wrap;padding-top:4px;border-top:1px solid var(--line)}
 .ucard-act{display:flex;gap:6px;flex-wrap:wrap}
+.upriv{background:var(--bg);border:1px solid var(--line);border-radius:7px;padding:6px 8px;font-size:11px;display:flex;flex-direction:column;gap:3px}
+.upriv-top{display:flex;align-items:center;justify-content:space-between;gap:6px}
 .toolname{font-weight:600;margin:18px 0 6px}
 .row{background:var(--card);border:1px solid var(--line);border-radius:8px;margin:6px 0}
 .head{display:flex;gap:8px;align-items:center;padding:8px 12px;cursor:pointer;flex-wrap:wrap}
@@ -2189,7 +3530,7 @@ function render(){if(!S)return;
       ${n?`<span class="tag t-no">${n} rules</span>`:''}
       ${actions.join('')}</div>
       <div class="body">${(p.legacy||[]).length?`<div class="file"><code>allowedTools (old format)</code>${p.legacy.map(r=>`<div class="rule"><span style="flex:1">${esc(r)}</span></div>`).join('')}</div>`:''}
-      ${p.exists?(filesHtml(p.files)||'<div class="mut">No permission file in this folder.</div>'):(p.source==='opened'?'<div class="mut">This folder is gone. Forget moves its Grok session folder to ~/.ai-access-backups.</div>':(t.id==='opencode'?'<div class="mut">This folder is gone. Forget removes its OpenCode DB records and sessions (backed up to ~/.ai-access-backups).</div>':'<div class="mut">This folder is gone. Forget removes its saved trust entry.</div>'))}</div></div>`;
+      ${p.exists?(filesHtml(p.files)||'<div class="mut">No permission file in this folder.</div>'):(p.source==='opened'?'<div class="mut">This folder is gone. Forget moves its Grok session folder to ~/.ai-access-backups.</div>':(t.id==='opencode'?'<div class="mut">This folder is gone. Forget removes its OpenCode DB records and sessions (backed up to ~/.ai-access-backups).</div>':(t.id==='vscode'?'<div class="mut">This folder is gone. Forget removes it from VS Code Workspace Trust (backed up to ~/.ai-access-backups).</div>':(t.id==='copilot'?(p.source==='session'?'<div class="mut">This folder is gone. Forget archives its Copilot CLI session folders to ~/.ai-access-backups.</div>':'<div class="mut">This folder is gone. Forget removes it from ~/.copilot/config.json and archives any missing sessions to ~/.ai-access-backups.</div>'):'<div class="mut">This folder is gone. Forget removes its saved trust entry.</div>'))))}</div></div>`;
    }).join('');
    const mode=t.mode&&!(t.globals&&t.globals.length)?`<div class="mut">${esc(t.mode)}</div>`:'';
    return `<div class="toolname">${esc(t.name)}</div>${mode}${global}${body||'<p class="mut">Nothing matches.</p>'}`;
@@ -2246,9 +3587,16 @@ function renderAgents(){
    const noteTxt=u.note||(v.note&&!v.updateAvailable&&v.latest!==v.installed?v.note:'');
    const note=noteTxt?`<div class="mut" style="font-size:11px">${esc(noteTxt)}</div>`:(!U?'<div class="mut" style="font-size:11px">Loading usage…</div>':'');
 
+   const pr=s.privacy||null;
+   const prCls=pr?(pr.status==='private'?'t-ok':(pr.status==='sharing'?'t-miss':(pr.status==='telemetry'?'t-wide':'t-no'))):'t-no';
+   const prTip=pr&&pr.details&&pr.details.length?pr.details.join('\n'):'';
+   const disBtn=pr&&pr.canDisableTelemetry?`<div style="margin-top:4px"><button class="sm pri" data-distelem="${id}">Disable telemetry</button></div>`:'';
+   const privHtml=pr?`<div class="upriv" title="${esc(prTip)}"><div class="upriv-top"><span class="mut">Data / training</span><span class="tag ${prCls}">${esc(pr.label)}</span></div><div>${esc(pr.training)}</div>${pr.telemetry?`<div class="mut">${esc(pr.telemetry)}</div>`:''}${disBtn}</div>`:'';
+
    const btnLbl=st.busy?'Updating…':(v.updateAvailable?`Update to ${v.latest}`:(id==='antigravity'?'Check update':'Update'));
    const updBtn=v.canUpdate?`<button class="sm ${v.updateAvailable?'pri':''}" data-upd="${id}" ${st.busy?'disabled':''}>${esc(btnLbl)}</button>`:'';
    const openBtn=s.app?`<button class="sm" data-open="${id}">Open</button>`:'';
+   const privBtn=pr&&pr.portalUrl?`<button class="sm" data-priv="${id}">${esc(pr.portalLabel||'Privacy')} ↗</button>`:'';
    const runTag=s.running?`<span class="tag t-ok">running</span>`:'';
    const msg=st.msg?`<div class="${st.ok===false?'t-miss':'t-ok'}" style="font-size:11px;white-space:pre-wrap">${esc(st.msg)}</div>`:'';
 
@@ -2259,11 +3607,11 @@ function renderAgents(){
          <span class="tag ${badgeCls}">${esc(badgeTxt)}</span>
        </div>
      </div>
-     <div style="display:flex;flex-direction:column;gap:6px">${lims}${stats}${note}</div>
+     <div style="display:flex;flex-direction:column;gap:6px">${lims}${stats}${note}${privHtml}</div>
      <div>
        ${msg}
        <div class="ucard-ft">
-         <div class="ucard-act">${updBtn}${openBtn}</div>
+         <div class="ucard-act">${updBtn}${openBtn}${privBtn}</div>
          ${runTag}
        </div>
      </div>
@@ -2314,12 +3662,31 @@ document.addEventListener('click',async e=>{const t=e.target;
  if(t.dataset.f){F=t.dataset.f;document.querySelectorAll('[data-f]').forEach(b=>b.classList.toggle('on',b===t));return render()}
  try{
   if(t.dataset.open){await api('/api/open',{tool:t.dataset.open});return}
+  if(t.dataset.priv){await api('/api/open_privacy',{tool:t.dataset.priv});return}
+  if(t.dataset.distelem){
+    const id=t.dataset.distelem;
+    const sTool=S&&S.tools?S.tools.find(x=>x.id===id):null;
+    const hint=sTool&&sTool.privacy&&sTool.privacy.disableHint?sTool.privacy.disableHint:`Disable local telemetry for ${id}?`;
+    let extra='';
+    if(id==='claude') extra='\n\nAfter applying, restart any open Claude CLI sessions and reload VS Code (if open), then verify with: claude auth status';
+    else if(id==='vscode'&&sTool&&sTool.running) extra='\n\nNote: VS Code is running — restart/reload VS Code after applying so the setting takes effect cleanly.';
+    if(confirm(hint+extra)){
+      await api('/api/disable_telemetry',{tool:id});
+      load();
+    }
+    return;
+  }
   if(t.id==='prune'){
     const groups=S.tools.filter(x=>TOOL==='all'||x.id===TOOL).map(x=>({tool:x.id,paths:x.projects.filter(p=>!p.exists&&p.forgettable).map(p=>p.path)})).filter(g=>g.paths.length);
     const lines=groups.flatMap(g=>g.paths.map(p=>g.tool+'  '+p));
     const notes=[];
     if(groups.some(g=>g.tool==='grok')) notes.push('Grok session folders for missing paths are backed up to ~/.ai-access-backups.');
     if(groups.some(g=>g.tool==='opencode')) notes.push('OpenCode sessions and DB records for missing paths are backed up to ~/.ai-access-backups.');
+    if(groups.some(g=>g.tool==='vscode')){
+      notes.push('VS Code Workspace Trust entries are backed up to ~/.ai-access-backups.');
+      if(S.tools.some(x=>x.id==='vscode'&&x.running)) notes.push('Note: VS Code is running — quit it first so it does not overwrite state.vscdb.');
+    }
+    if(groups.some(g=>g.tool==='copilot')) notes.push('Copilot CLI sessions and config entries for missing paths are backed up to ~/.ai-access-backups.');
     const note=notes.length?'\n\n'+notes.join('\n'):'';
     if(confirm('Forget '+lines.length+' missing folder(s)?\n\n'+lines.join('\n')+note)){
       for(const g of groups) await api('/api/forget',g); load();
@@ -2338,12 +3705,16 @@ document.addEventListener('click',async e=>{const t=e.target;
     if(confirm('Trust '+p+'?\nThis writes ~/.grok/trusted_folders.toml, the same file Grok uses.\nGrok will load this folder\'s project hooks, instructions, and MCP servers.\nAlways-approve stays as it is.')){await api('/api/trust',{tool,path:p});load()} return;
   }
   if(t.dataset.a==='untrust'){
+    const toolObj=S.tools.find(x=>x.id===tool);
+    const vscWarn=toolObj&&toolObj.running?'\n\nNote: VS Code is currently running and may overwrite state.vscdb on exit unless you quit it first.':'';
     const msg={
       claude:'Untrust '+p+'?\nYou will see the trust prompt again next time.',
       grok:'Record '+p+' as not trusted?\nGrok keeps that decision and will not ask again until you Forget it.',
       antigravity:'Remove Antigravity trust for '+p+'?\nAntigravity CLI will ask the next time you open this folder.',
       codex:'Remove Codex trust for '+p+'?\nChatGPT will ask the next time you open this folder.',
-      opencode:'Remove OpenCode project registration for '+p+'?\nSession history in opencode.db is left in place.'
+      opencode:'Remove OpenCode project registration for '+p+'?\nSession history in opencode.db is left in place.',
+      vscode:'Remove VS Code Workspace Trust for '+p+'?\nVS Code will ask again next time you open this folder.'+vscWarn,
+      copilot:'Remove Copilot CLI trust for '+p+'?\nCopilot CLI will ask again next time you open this folder. Session history is left in place.'
     }[tool]||('Untrust '+p+'?');
     if(confirm(msg)){await api('/api/untrust',{tool,path:p});load()} return;
   }
@@ -2355,6 +3726,9 @@ document.addEventListener('click',async e=>{const t=e.target;
     if(grokSession) msg='Forget '+p+'?\nThis moves its Grok session folder from ~/.grok/sessions into ~/.ai-access-backups (and removes any saved trust entry).';
     else if(tool==='opencode'&&proj&&!proj.exists) msg='Forget '+p+'?\nThis removes its OpenCode project records and session history from opencode.db (backed up to ~/.ai-access-backups first).';
     else if(tool==='opencode') msg='Forget '+p+'?\nThis removes its OpenCode project registration from opencode.db. Session history is left in place.';
+    else if(tool==='vscode') msg='Forget '+p+'?\nThis removes it from VS Code Workspace Trust (backed up to ~/.ai-access-backups first).'+(toolObj&&toolObj.running?'\n\nNote: VS Code is currently running and may overwrite state.vscdb on exit unless you quit it first.':'');
+    else if(tool==='copilot'&&proj&&!proj.exists) msg='Forget '+p+'?\nThis removes any saved Copilot CLI trust entry and moves its session folder(s) from ~/.copilot/session-state into ~/.ai-access-backups.';
+    else if(tool==='copilot') msg='Forget '+p+'?\nThis removes its saved trust entry from ~/.copilot/config.json. Session history is left in place.';
     if(confirm(msg)){await api('/api/forget',{tool,paths:[p]});load()} return;
   }
   if(t.closest('.head')){const key=tool?tool+'::'+p:p; open.has(key)?open.delete(key):open.add(key); row.classList.toggle('open')}
@@ -2363,7 +3737,7 @@ document.getElementById('q').oninput=render;load();loadUsage();loadVersions();se
 </script></body></html>"""
 
 
-def serve(monitor: Monitor, port: int, open_browser: bool):
+def start_server(monitor: Monitor, port: int = 0):
     token = secrets.token_urlsafe(16)
 
     class H(BaseHTTPRequestHandler):
@@ -2428,6 +3802,10 @@ def serve(monitor: Monitor, port: int, open_browser: bool):
                 elif p == "/api/open":
                     open_app(body["tool"])
                     changed = 1
+                elif p == "/api/open_privacy":
+                    changed = monitor.open_privacy(body["tool"])
+                elif p == "/api/disable_telemetry":
+                    changed = monitor.disable_telemetry(body["tool"])
                 elif p == "/api/update":
                     res = monitor.update_tool(body["tool"])
                     return self._send(200, json.dumps(res))
@@ -2447,6 +3825,11 @@ def serve(monitor: Monitor, port: int, open_browser: bool):
 
     srv = Srv(("127.0.0.1", port), H)
     url = f"http://127.0.0.1:{srv.server_address[1]}/?token={token}"
+    return srv, url
+
+
+def serve(monitor: Monitor, port: int, open_browser: bool):
+    srv, url = start_server(monitor, port)
     print(f"Dashboard: {url}\nCtrl+C to stop.")
     if open_browser:
         webbrowser.open(url)
@@ -2506,20 +3889,37 @@ def print_versions(state):
             print(f"  ! {t['note']}")
 
 
+def print_privacy(state):
+    print(f"Privacy checked at {state['checkedAt']}")
+    for t in state["tools"]:
+        print(f"\n{t['name']} [{t['status']}: {t['label']}]")
+        print(f"  training:  {t['training']}")
+        if t.get("telemetry"):
+            print(f"  telemetry: {t['telemetry']}")
+        for d in t.get("details") or []:
+            print(f"  - {d}")
+        if t.get("portalUrl"):
+            print(f"  portal:    {t['portalUrl']}")
+
+
 def main():
-    ap = argparse.ArgumentParser(description="Folder trust, usage & version monitor for Claude, Grok, Antigravity, GPT/Codex, and OpenCode")
+    ap = argparse.ArgumentParser(description="Folder trust, usage, version & privacy monitor for Claude, Grok, Antigravity, GPT/Codex, OpenCode, VS Code, and Copilot CLI")
     ap.add_argument("--list", action="store_true", help="print summary and exit")
     ap.add_argument("--usage", action="store_true", help="print usage/quota summary and exit")
     ap.add_argument("--versions", action="store_true", help="check CLI versions & updates and exit")
+    ap.add_argument("--privacy", action="store_true", help="check model-training & telemetry privacy settings and exit")
     ap.add_argument("--prune", action="store_true", help="forget folders that no longer exist")
     ap.add_argument("--yes", action="store_true", help="with --prune: skip confirmation")
-    ap.add_argument("--tool", choices=sorted(APPS), help="limit --list/--usage/--versions/--prune to one tool")
+    ap.add_argument("--tool", choices=sorted(TOOL_IDS), help="limit --list/--usage/--versions/--privacy/--prune to one tool")
     ap.add_argument("--port", type=int, default=0, help="port for dashboard (default: random)")
     ap.add_argument("--no-browser", action="store_true")
     ap.add_argument("--home", type=Path, default=Path.home(), help=argparse.SUPPRESS)
     a = ap.parse_args()
     monitor = Monitor(a.home)
 
+    if a.privacy:
+        print_privacy(monitor.privacy(a.tool))
+        return 0
     if a.versions:
         print_versions(monitor.versions(a.tool))
         return 0

@@ -1,20 +1,21 @@
 # AI Access Monitor
 
-Local folder trust, permission, usage-quota, and CLI version/update dashboard for coding agents on macOS:
+Local folder trust, permission, usage-quota, model-training/telemetry privacy, and CLI version/update dashboard for coding agents on macOS:
 
 - **Claude Code** (`~/.claude.json`, `~/.claude/settings*.json`, `<folder>/.claude/settings*.json`)
 - **Grok** (`~/.grok/trusted_folders.toml`, `~/.grok/sessions/`, `~/.grok/config.toml`)
 - **Antigravity** (`~/.gemini/antigravity-cli/settings.json`, `~/.gemini/config/`)
 - **GPT (Codex)** (`~/.codex/config.toml`, `~/.codex/sessions/`)
 - **OpenCode** (`~/.config/opencode/opencode.json[c]`, `<folder>/opencode.json[c]`, `~/.local/share/opencode/opencode.db`)
+- **VS Code** (`~/.vscode-shared/sharedStorage/state.vscdb` or legacy `Code/User/globalStorage/state.vscdb`, `Code/User/settings.json`, `agent-host-config.json`)
+- **Copilot CLI** (`~/.copilot/config.json`, `~/.copilot/settings.json`, `~/.copilot/permissions-config.json`, `~/.copilot/session-state/`)
 
 Every edit backs up the previous file, session directory, or removed database records to `~/.ai-access-backups/` first. The local dashboard listens on `127.0.0.1` only and requires a per-run token.
 
 ## Requirements
 
-- macOS 13+ (for the `.app` wrapper)
-- Python 3.11+ (`tomllib`, e.g. `brew install python`)
-- Xcode Command Line Tools (`swiftc`, `codesign`) to build the macOS wrapper
+- **macOS:** macOS 13+ (for the `.app` wrapper), Python 3.11+ (`tomllib`, e.g. `brew install python`), Xcode Command Line Tools (`swiftc`, `codesign`)
+- **Windows:** Windows 10/11 with Microsoft Edge WebView2 Runtime (or download the standalone `.exe` from GitHub Releases; Python 3.11+ + `pyinstaller`, `pywebview`, `pillow` to build from source)
 
 ## Build & Install the macOS App
 
@@ -29,18 +30,29 @@ open "AI Access Monitor.app"
 
 `cc_trust.py` is bundled directly inside `AI Access Monitor.app/Contents/Resources/` so the `.app` is self-contained and works in `/Applications`. After editing `cc_trust.py`, re-run `./macos/build.sh` (or `./macos/build.sh --install`), or set `AI_ACCESS_MONITOR_SCRIPT=/path/to/cc_trust.py` for live development without rebuilding.
 
-## Packaging a Release (DMG & ZIP)
+## Build the Windows App (.exe)
+
+```powershell
+python -m pip install pyinstaller pywebview pillow
+pwsh -File windows/build.ps1
+```
+
+This outputs `dist/AI-Access-Monitor-<version>-win-x64.exe`.
+
+## Packaging a Release (macOS DMG/ZIP & Windows EXE)
 
 ```bash
+# Local macOS DMG + ZIP
 ./macos/package.sh
 ```
 
-This creates `dist/AI-Access-Monitor-<version>-<arch>.dmg`, `dist/AI-Access-Monitor-<version>-<arch>.zip`, and `dist/SHA256SUMS.txt`.
+Pushing a version tag (`v*`) triggers the GitHub Actions release workflow to build both macOS (`.dmg`, `.zip`) and Windows (`.exe`) artifacts and upload them with `SHA256SUMS.txt` to GitHub Releases.
 
-> **Note for downloaded unsigned builds:** Because the app is ad-hoc signed without an Apple Developer ID certificate, macOS Gatekeeper may warn on first open after downloading from GitHub. Right-click the app → **Open**, or run:
+> **Note for downloaded unsigned builds:** Because the macOS app is ad-hoc signed without an Apple Developer ID certificate, macOS Gatekeeper may warn on first open after downloading from GitHub. Right-click the app → **Open**, or run:
 > ```bash
 > xattr -dr com.apple.quarantine "/Applications/AI Access Monitor.app"
 > ```
+> On Windows, SmartScreen may warn on first run for unsigned `.exe` downloads (`More info` → `Run anyway`).
 
 ## CLI Usage
 
@@ -48,6 +60,7 @@ This creates `dist/AI-Access-Monitor-<version>-<arch>.dmg`, `dist/AI-Access-Moni
 /opt/homebrew/bin/python3 cc_trust.py --list
 /opt/homebrew/bin/python3 cc_trust.py --usage
 /opt/homebrew/bin/python3 cc_trust.py --versions
+/opt/homebrew/bin/python3 cc_trust.py --privacy
 /opt/homebrew/bin/python3 cc_trust.py --list --tool opencode
 /opt/homebrew/bin/python3 cc_trust.py --prune
 ```

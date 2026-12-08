@@ -3,3 +3,6 @@ __pycache__/
 *.py[cod]
 AI Access Monitor.app/
 dist/
+build/
+*.spec
+windows/AppIcon.ico
