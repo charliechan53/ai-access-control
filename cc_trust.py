@@ -205,6 +205,32 @@ def _set_toml_section_key(text: str, section: str, key: str, value_literal: str)
     return res
 
 
+def _set_toml_top_key(text: str, key: str, value_literal: str) -> str:
+    """Set top-level `key = value_literal` before the first [table] header."""
+    nl = newline_of(text or "\n")
+    lines = text.splitlines(keepends=True) if text else []
+    first_tbl = len(lines)
+    for i, line in enumerate(lines):
+        if line.lstrip().startswith("["):
+            first_tbl = i
+            break
+    key_re = re.compile(rf"^(\s*){re.escape(key)}\s*=")
+    for i in range(first_tbl):
+        raw = lines[i].strip()
+        if not raw or raw.startswith("#"):
+            continue
+        m = key_re.match(lines[i])
+        if m:
+            lines[i] = f"{m.group(1)}{key} = {value_literal}{nl}"
+            res = join_lines(lines)
+            tomllib.loads(res)
+            return res
+    lines.insert(first_tbl, f"{key} = {value_literal}{nl}")
+    res = join_lines(lines)
+    tomllib.loads(res)
+    return res
+
+
 def body_assignments(body_lines):
     """Non-comment assignment keys in a table body."""
     keys = []
@@ -674,6 +700,18 @@ def _env_truthy(val) -> bool:
     return str(val or "").strip().lower() in ("1", "true", "yes", "on")
 
 
+def _settings_pack(mode_summary: str, sandbox_summary: str, editable: bool = True, controls=None,
+                   add_rule_kinds=None, rule_placeholder: str = ""):
+    return {
+        "modeSummary": mode_summary,
+        "sandboxSummary": sandbox_summary,
+        "editable": bool(editable),
+        "controls": controls or [],
+        "addRuleKinds": list(add_rule_kinds or []),
+        "rulePlaceholder": rule_placeholder,
+    }
+
+
 def _run_update_cmd(tool, cmd: list[str], timeout: int = 180):
     before = tool.version_info().get("installed")
     try:
@@ -790,6 +828,7 @@ class ClaudeTool:
             "projects": projects,
             "app": app_name if has_app else None,
             "privacy": self.privacy(),
+            "settings": self.settings_info(),
         }
 
     def _edit_projects(self, fn):
@@ -991,6 +1030,109 @@ class ClaudeTool:
         if not isinstance(env, dict):
             raise ValueError(f"{f}: env is not an object")
         env["DISABLE_TELEMETRY"] = "1"
+        self.backups.write_json(f, data)
+        return 1
+
+    def settings_info(self):
+        f = self.global_files[0][0]
+        data, err = load_json(f)
+        editable = err is None and (data is None or isinstance(data, dict))
+        cfg = data if isinstance(data, dict) else {}
+        perms = cfg.get("permissions") if isinstance(cfg.get("permissions"), dict) else {}
+        mode = perms.get("defaultMode") if isinstance(perms.get("defaultMode"), str) else "default"
+        telem_off = _env_truthy(os.environ.get("DISABLE_TELEMETRY")) or _env_truthy(
+            os.environ.get("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC")
+        )
+        for gf, _ in self.global_files:
+            gd, _ = load_json(gf)
+            emap = gd.get("env") if isinstance(gd, dict) and isinstance(gd.get("env"), dict) else {}
+            if _env_truthy(emap.get("DISABLE_TELEMETRY")) or _env_truthy(emap.get("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC")):
+                telem_off = True
+        controls = [
+            {
+                "key": "defaultMode",
+                "label": "Permission mode",
+                "type": "select",
+                "value": mode,
+                "options": ["default", "acceptEdits", "plan", "dontAsk", "bypassPermissions"],
+                "warn": ["bypassPermissions", "dontAsk"],
+            },
+            {
+                "key": "disableTelemetry",
+                "label": "Disable telemetry (DISABLE_TELEMETRY=1)",
+                "type": "bool",
+                "value": telem_off,
+                "warn": [False],
+            },
+        ]
+        return _settings_pack(
+            mode,
+            "Built-in tool permissions",
+            editable=editable,
+            controls=controls if editable else [],
+            add_rule_kinds=CLAUDE_KINDS if editable else [],
+            rule_placeholder="e.g. Bash(git status) or Read(~/Projects/**)",
+        )
+
+    def set_setting(self, key: str, value):
+        f = self.global_files[0][0]
+        if f.is_file():
+            data, err = load_json(f)
+            if err or not isinstance(data, dict):
+                raise ValueError(f"cannot parse {f}: {err}")
+        else:
+            data = {}
+        if key == "defaultMode":
+            valid = ("default", "acceptEdits", "plan", "dontAsk", "bypassPermissions")
+            if value not in valid:
+                raise ValueError(f"invalid defaultMode: {value}")
+            perms = data.setdefault("permissions", {})
+            if not isinstance(perms, dict):
+                raise ValueError("permissions is not an object")
+            if value == "default":
+                perms.pop("defaultMode", None)
+                if not perms:
+                    data.pop("permissions", None)
+            else:
+                perms["defaultMode"] = value
+        elif key == "disableTelemetry":
+            if not isinstance(value, bool):
+                raise ValueError("disableTelemetry must be boolean")
+            env = data.setdefault("env", {})
+            if not isinstance(env, dict):
+                raise ValueError("env is not an object")
+            if value:
+                env["DISABLE_TELEMETRY"] = "1"
+            else:
+                env.pop("DISABLE_TELEMETRY", None)
+                if not env:
+                    data.pop("env", None)
+        else:
+            raise ValueError(f"unknown Claude setting: {key}")
+        self.backups.write_json(f, data)
+        return 1
+
+    def add_rule(self, kind: str, rule: str):
+        if kind not in CLAUDE_KINDS:
+            raise ValueError("bad kind")
+        rule = str(rule or "").strip()
+        if not rule:
+            raise ValueError("rule cannot be empty")
+        f = self.global_files[0][0]
+        if f.is_file():
+            data, err = load_json(f)
+            if err or not isinstance(data, dict):
+                raise ValueError(f"cannot parse {f}: {err}")
+        else:
+            data = {}
+        perms = data.setdefault("permissions", {})
+        if not isinstance(perms, dict):
+            raise ValueError("permissions is not an object")
+        items = perms.setdefault(kind, [])
+        if not isinstance(items, list):
+            raise ValueError(f"permissions.{kind} is not a list")
+        if rule not in items:
+            items.append(rule)
         self.backups.write_json(f, data)
         return 1
 
@@ -1368,6 +1510,57 @@ class GrokTool:
             details,
         )
 
+    def settings_info(self):
+        doc, err = load_toml(self.config_file)
+        editable = err is None
+        ui = doc.get("ui") if isinstance(doc, dict) and isinstance(doc.get("ui"), dict) else {}
+        pmode = ui.get("permission_mode") if isinstance(ui.get("permission_mode"), str) else "ask"
+        yolo = bool(ui.get("yolo", False))
+        controls = [
+            {
+                "key": "permission_mode",
+                "label": "Permission mode",
+                "type": "select",
+                "value": pmode,
+                "options": ["ask", "always-approve"],
+                "warn": ["always-approve"],
+            },
+            {
+                "key": "yolo",
+                "label": "YOLO mode (auto-approve all)",
+                "type": "bool",
+                "value": yolo,
+                "warn": [True],
+            },
+        ]
+        return _settings_pack(
+            "yolo" if yolo else pmode,
+            "Folder trust + tool approval",
+            editable=editable,
+            controls=controls if editable else [],
+        )
+
+    def set_setting(self, key: str, value):
+        text = ""
+        if self.config_file.is_file():
+            text = self.config_file.read_text(encoding="utf-8")
+            try:
+                tomllib.loads(text)
+            except tomllib.TOMLDecodeError as e:
+                raise ValueError(f"cannot parse {self.config_file}: {e}") from e
+        if key == "permission_mode":
+            if value not in ("ask", "always-approve"):
+                raise ValueError(f"invalid permission_mode: {value}")
+            updated = _set_toml_section_key(text, "ui", "permission_mode", toml_basic(value))
+        elif key == "yolo":
+            if not isinstance(value, bool):
+                raise ValueError("yolo must be boolean")
+            updated = _set_toml_section_key(text, "ui", "yolo", "true" if value else "false")
+        else:
+            raise ValueError(f"unknown Grok setting: {key}")
+        self.backups.write_text(self.config_file, updated)
+        return 1
+
 
 class AntigravityTool:
     id = "antigravity"
@@ -1689,6 +1882,45 @@ class AntigravityTool:
             details,
         )
 
+    def settings_info(self):
+        data, err = load_json(self.settings_file)
+        shared, _ = load_json(self.shared_config)
+        editable = err is None and (data is None or isinstance(data, dict))
+        model = data.get("model") if isinstance(data, dict) and isinstance(data.get("model"), str) else "default"
+        us = shared.get("userSettings") if isinstance(shared, dict) and isinstance(shared.get("userSettings"), dict) else {}
+        sb = "enabled" if us.get("sandboxEnabledAtV2Migration") else "default"
+        return _settings_pack(
+            model,
+            sb,
+            editable=editable,
+            controls=[],
+            add_rule_kinds=ANTIGRAVITY_KINDS if editable else [],
+            rule_placeholder="e.g. Bash(git status)",
+        )
+
+    def add_rule(self, kind: str, rule: str):
+        if kind not in ANTIGRAVITY_KINDS:
+            raise ValueError("bad kind")
+        rule = str(rule or "").strip()
+        if not rule:
+            raise ValueError("rule cannot be empty")
+        if self.settings_file.is_file():
+            data, err = load_json(self.settings_file)
+            if err or not isinstance(data, dict):
+                raise ValueError(f"cannot parse {self.settings_file}: {err}")
+        else:
+            data = {}
+        perms = data.setdefault("permissions", {})
+        if not isinstance(perms, dict):
+            raise ValueError("permissions is not an object")
+        items = perms.setdefault(kind, [])
+        if not isinstance(items, list):
+            raise ValueError(f"permissions.{kind} is not a list")
+        if rule not in items:
+            items.append(rule)
+        self.backups.write_json(self.settings_file, data, 0o600)
+        return 1
+
 
 class CodexTool:
     id = "codex"
@@ -1882,6 +2114,66 @@ class CodexTool:
             except tomllib.TOMLDecodeError as e:
                 raise ValueError(f"cannot parse {self.config_file}: {e}") from e
         updated = _set_toml_section_key(text, "analytics", "enabled", "false")
+        self.backups.write_text(self.config_file, updated)
+        return 1
+
+    def settings_info(self):
+        doc, err = load_toml(self.config_file)
+        editable = err is None
+        cfg = doc if isinstance(doc, dict) else {}
+        apol = cfg.get("approval_policy") if isinstance(cfg.get("approval_policy"), str) else "on-request"
+        smode = cfg.get("sandbox_mode") if isinstance(cfg.get("sandbox_mode"), str) else "workspace-write"
+        analytics = cfg.get("analytics") if isinstance(cfg.get("analytics"), dict) else {}
+        a_on = analytics.get("enabled") is not False
+        controls = [
+            {
+                "key": "approval_policy",
+                "label": "Approval policy",
+                "type": "select",
+                "value": apol,
+                "options": ["untrusted", "on-failure", "on-request", "never"],
+                "warn": ["never"],
+            },
+            {
+                "key": "sandbox_mode",
+                "label": "Sandbox mode",
+                "type": "select",
+                "value": smode,
+                "options": ["read-only", "workspace-write", "danger-full-access"],
+                "warn": ["danger-full-access"],
+            },
+            {
+                "key": "analytics",
+                "label": "Analytics enabled",
+                "type": "bool",
+                "value": a_on,
+                "warn": [True],
+            },
+        ]
+        return _settings_pack(apol, smode, editable=editable, controls=controls if editable else [])
+
+    def set_setting(self, key: str, value):
+        text = ""
+        if self.config_file.is_file():
+            text = self.config_file.read_text(encoding="utf-8")
+            try:
+                tomllib.loads(text)
+            except tomllib.TOMLDecodeError as e:
+                raise ValueError(f"cannot parse {self.config_file}: {e}") from e
+        if key == "approval_policy":
+            if value not in ("untrusted", "on-failure", "on-request", "never"):
+                raise ValueError(f"invalid approval_policy: {value}")
+            updated = _set_toml_top_key(text, "approval_policy", toml_basic(value))
+        elif key == "sandbox_mode":
+            if value not in ("read-only", "workspace-write", "danger-full-access"):
+                raise ValueError(f"invalid sandbox_mode: {value}")
+            updated = _set_toml_top_key(text, "sandbox_mode", toml_basic(value))
+        elif key == "analytics":
+            if not isinstance(value, bool):
+                raise ValueError("analytics must be boolean")
+            updated = _set_toml_section_key(text, "analytics", "enabled", "true" if value else "false")
+        else:
+            raise ValueError(f"unknown Codex setting: {key}")
         self.backups.write_text(self.config_file, updated)
         return 1
 
@@ -2329,6 +2621,97 @@ class OpenCodeTool:
             telemetry = f"share = {share or 'manual'}"
         return _privacy_pack(self, status, label, training, telemetry, None, None, details)
 
+    def settings_info(self):
+        cfg, jerr = load_json(self.config_json)
+        editable = jerr is None and (cfg is None or isinstance(cfg, dict))
+        if not isinstance(cfg, dict):
+            cfg, _ = load_jsonc(self.config_jsonc)
+            cfg = cfg if isinstance(cfg, dict) else {}
+        perm = cfg.get("permission")
+        share = cfg.get("share") if isinstance(cfg.get("share"), str) else "manual"
+        controls = []
+        if editable:
+            if perm is None or isinstance(perm, str):
+                controls.append({
+                    "key": "permission",
+                    "label": "Global permission default",
+                    "type": "select",
+                    "value": perm if isinstance(perm, str) else "ask",
+                    "options": ["ask", "allow", "deny"],
+                    "warn": ["allow"],
+                })
+            controls.append({
+                "key": "share",
+                "label": "Session sharing",
+                "type": "select",
+                "value": share,
+                "options": ["manual", "disabled", "auto"],
+                "warn": ["auto"],
+            })
+        msum = perm if isinstance(perm, str) else ("custom" if isinstance(perm, dict) else "ask")
+        return _settings_pack(
+            msum,
+            "Per-tool permission map",
+            editable=editable,
+            controls=controls,
+            add_rule_kinds=OPENCODE_KINDS if editable else [],
+            rule_placeholder="e.g. bash or bash: git status",
+        )
+
+    def set_setting(self, key: str, value):
+        if self.config_json.is_file():
+            data, err = load_json(self.config_json)
+            if err or not isinstance(data, dict):
+                raise ValueError(f"cannot parse {self.config_json}: {err}")
+        else:
+            data = {}
+        if key == "permission":
+            if value not in ("ask", "allow", "deny"):
+                raise ValueError(f"invalid permission: {value}")
+            data["permission"] = value
+        elif key == "share":
+            if value not in ("manual", "disabled", "auto"):
+                raise ValueError(f"invalid share: {value}")
+            data["share"] = value
+        else:
+            raise ValueError(f"unknown OpenCode setting: {key}")
+        self.backups.write_json(self.config_json, data)
+        return 1
+
+    def add_rule(self, kind: str, rule: str):
+        if kind not in OPENCODE_KINDS:
+            raise ValueError("bad kind")
+        rule = str(rule or "").strip()
+        if not rule:
+            raise ValueError("rule cannot be empty")
+        if self.config_json.is_file():
+            data, err = load_json(self.config_json)
+            if err or not isinstance(data, dict):
+                raise ValueError(f"cannot parse {self.config_json}: {err}")
+        else:
+            data = {}
+        perm = data.get("permission")
+        if isinstance(perm, str):
+            perm = {"*": perm}
+            data["permission"] = perm
+        elif not isinstance(perm, dict):
+            perm = {}
+            data["permission"] = perm
+        if ": " in rule:
+            tool_name, pat = rule.split(": ", 1)
+            sub = perm.get(tool_name)
+            if isinstance(sub, str):
+                sub = {"*": sub}
+                perm[tool_name] = sub
+            elif not isinstance(sub, dict):
+                sub = {}
+                perm[tool_name] = sub
+            sub[pat] = kind
+        else:
+            perm[rule] = kind
+        self.backups.write_json(self.config_json, data)
+        return 1
+
 
 class VSCodeTool:
     id = "vscode"
@@ -2743,6 +3126,121 @@ class VSCodeTool:
             self.backups.write_json(self.agent_host_cfg, adata)
             changed += 1
         return changed
+
+    def settings_info(self):
+        _, serr_pure = load_json(self.settings_file)
+        _, aerr_pure = load_json(self.agent_host_cfg)
+        s_editable = serr_pure is None
+        a_editable = (aerr_pure is None) and self.agent_host_cfg.is_file()
+        scfg, _ = load_jsonc(self.settings_file)
+        scfg = scfg if isinstance(scfg, dict) else {}
+        perm = scfg.get("chat.permissions.default") if isinstance(scfg.get("chat.permissions.default"), str) else "default"
+        sb = str(scfg.get("chat.agent.sandbox.enabled", "off"))
+        wt = scfg.get("security.workspace.trust.enabled") is not False
+        tl = scfg.get("telemetry.telemetryLevel") if isinstance(scfg.get("telemetry.telemetryLevel"), str) else "all"
+        controls = []
+        if s_editable:
+            controls = [
+                {
+                    "key": "chat.permissions.default",
+                    "label": "Chat permissions default",
+                    "type": "select",
+                    "value": perm,
+                    "options": ["default", "autopilot"],
+                    "warn": ["autopilot"],
+                },
+                {
+                    "key": "chat.agent.sandbox.enabled",
+                    "label": "Agent sandbox",
+                    "type": "select",
+                    "value": sb,
+                    "options": ["on", "off"],
+                    "warn": ["off"],
+                },
+                {
+                    "key": "security.workspace.trust.enabled",
+                    "label": "Workspace Trust enabled",
+                    "type": "bool",
+                    "value": wt,
+                    "warn": [False],
+                },
+                {
+                    "key": "telemetry.telemetryLevel",
+                    "label": "Telemetry level",
+                    "type": "select",
+                    "value": tl,
+                    "options": ["off", "crash", "error", "all"],
+                    "warn": ["all"],
+                },
+            ]
+        return _settings_pack(
+            perm,
+            sb if sb in ("on", "off") else "default",
+            editable=s_editable or a_editable,
+            controls=controls,
+            add_rule_kinds=VSCODE_KINDS if a_editable else [],
+            rule_placeholder="e.g. WebFetch(docs.python.org)",
+        )
+
+    def set_setting(self, key: str, value):
+        if self.settings_file.is_file():
+            sdata, serr = load_json(self.settings_file)
+            if serr or not isinstance(sdata, dict):
+                raise ValueError(f"cannot parse {self.settings_file}: {serr}")
+        else:
+            sdata = {}
+        if key == "chat.permissions.default":
+            if value not in ("default", "autopilot"):
+                raise ValueError(f"invalid chat.permissions.default: {value}")
+            if value == "default":
+                sdata.pop(key, None)
+            else:
+                sdata[key] = value
+        elif key == "chat.agent.sandbox.enabled":
+            if value not in ("on", "off"):
+                raise ValueError(f"invalid sandbox setting: {value}")
+            sdata[key] = value
+        elif key == "security.workspace.trust.enabled":
+            if not isinstance(value, bool):
+                raise ValueError("security.workspace.trust.enabled must be boolean")
+            sdata[key] = value
+        elif key == "telemetry.telemetryLevel":
+            if value not in ("off", "crash", "error", "all"):
+                raise ValueError(f"invalid telemetryLevel: {value}")
+            sdata[key] = value
+            if value == "off" and self.agent_host_cfg.is_file():
+                adata, aerr = load_json(self.agent_host_cfg)
+                if aerr is None and isinstance(adata, dict):
+                    adata["telemetryLevel"] = "off"
+                    adata["editTelemetryEnabled"] = False
+                    adata["disableRepoInfoTelemetry"] = True
+                    self.backups.write_json(self.agent_host_cfg, adata)
+        else:
+            raise ValueError(f"unknown VS Code setting: {key}")
+        self.backups.write_json(self.settings_file, sdata)
+        return 1
+
+    def add_rule(self, kind: str, rule: str):
+        if kind not in VSCODE_KINDS:
+            raise ValueError("bad kind")
+        rule = str(rule or "").strip()
+        if not rule:
+            raise ValueError("rule cannot be empty")
+        if not self.agent_host_cfg.is_file():
+            raise FileNotFoundError("agent-host-config.json not found")
+        data, err = load_json(self.agent_host_cfg)
+        if err or not isinstance(data, dict):
+            raise ValueError(f"cannot parse {self.agent_host_cfg}: {err}")
+        perms = data.setdefault("permissions", {})
+        if not isinstance(perms, dict):
+            raise ValueError("permissions is not an object")
+        items = perms.setdefault(kind, [])
+        if not isinstance(items, list):
+            raise ValueError(f"permissions.{kind} is not a list")
+        if rule not in items:
+            items.append(rule)
+        self.backups.write_json(self.agent_host_cfg, data)
+        return 1
 
 
 class CopilotTool:
@@ -3259,6 +3757,84 @@ class CopilotTool:
         self.backups.write_json(self.settings_file, data)
         return 1
 
+    def settings_info(self):
+        data, err = load_json(self.settings_file)
+        editable = err is None and (data is None or isinstance(data, dict))
+        scfg = data if isinstance(data, dict) else {}
+        if not editable:
+            alt, _ = load_jsonc(self.settings_file)
+            scfg = alt if isinstance(alt, dict) else {}
+        dmode = scfg.get("defaultMode") if isinstance(scfg.get("defaultMode"), str) else "interactive"
+        pmode = scfg.get("defaultPermissionMode") if isinstance(scfg.get("defaultPermissionMode"), str) else "manual"
+        controls = []
+        if editable:
+            controls = [
+                {
+                    "key": "defaultMode",
+                    "label": "Default mode",
+                    "type": "select",
+                    "value": dmode,
+                    "options": ["interactive", "plan", "autopilot"],
+                    "warn": ["autopilot"],
+                },
+                {
+                    "key": "defaultPermissionMode",
+                    "label": "Default permission mode",
+                    "type": "select",
+                    "value": pmode,
+                    "options": ["manual", "assisted", "allow-all"],
+                    "warn": ["allow-all"],
+                },
+            ]
+        return _settings_pack(
+            f"{dmode} / {pmode}",
+            "Command sandbox (CLI)",
+            editable=editable,
+            controls=controls,
+            add_rule_kinds=COPILOT_KINDS if editable else [],
+            rule_placeholder="e.g. github.com or https://docs.example.com",
+        )
+
+    def set_setting(self, key: str, value):
+        if self.settings_file.is_file():
+            data, err = load_json(self.settings_file)
+            if err or not isinstance(data, dict):
+                raise ValueError(f"cannot parse {self.settings_file}: {err}")
+        else:
+            data = {}
+        if key == "defaultMode":
+            if value not in ("interactive", "plan", "autopilot"):
+                raise ValueError(f"invalid defaultMode: {value}")
+            data[key] = value
+        elif key == "defaultPermissionMode":
+            if value not in ("manual", "assisted", "allow-all"):
+                raise ValueError(f"invalid defaultPermissionMode: {value}")
+            data[key] = value
+        else:
+            raise ValueError(f"unknown Copilot setting: {key}")
+        self.backups.write_json(self.settings_file, data)
+        return 1
+
+    def add_rule(self, kind: str, rule: str):
+        if kind not in COPILOT_KINDS:
+            raise ValueError("bad kind")
+        rule = str(rule or "").strip()
+        if not rule:
+            raise ValueError("rule cannot be empty")
+        if self.settings_file.is_file():
+            data, err = load_json(self.settings_file)
+            if err or not isinstance(data, dict):
+                raise ValueError(f"cannot parse {self.settings_file}: {err}")
+        else:
+            data = {}
+        items = data.setdefault(kind, [])
+        if not isinstance(items, list):
+            raise ValueError(f"{kind} is not a list")
+        if rule not in items:
+            items.append(rule)
+        self.backups.write_json(self.settings_file, data)
+        return 1
+
 
 class Monitor:
     def __init__(self, home: Path):
@@ -3320,6 +3896,22 @@ class Monitor:
             if fn is None:
                 raise ValueError(f"{tool.name} does not have a local telemetry toggle")
             return fn()
+
+    def set_setting(self, tool_id, key, value):
+        with self.lock:
+            tool = self._tool(tool_id)
+            fn = getattr(tool, "set_setting", None)
+            if fn is None:
+                raise ValueError(f"{tool.name} does not support editable settings")
+            return fn(key, value)
+
+    def add_rule(self, tool_id, kind, rule):
+        with self.lock:
+            tool = self._tool(tool_id)
+            fn = getattr(tool, "add_rule", None)
+            if fn is None:
+                raise ValueError(f"{tool.name} does not support adding global rules")
+            return fn(kind, rule)
 
     def update_tool(self, tool_id):
         tool = self._tool(tool_id)
@@ -3434,7 +4026,25 @@ details.notices ul{margin:6px 0 2px 18px;padding:0;color:var(--mut);font-size:12
 .file{margin:6px 0 10px}.file code{font-size:12px}
 .rule{display:flex;gap:8px;align-items:center;font-family:ui-monospace,Menlo,monospace;font-size:12px;padding:2px 0}
 .rule button{padding:0 6px;font-size:11px}
-.k{width:150px;color:var(--mut);flex:none}input{font:inherit;padding:5px 9px;border:1px solid var(--line);border-radius:7px;background:var(--card);color:var(--fg);flex:1;min-width:180px}
+.k{width:150px;color:var(--mut);flex:none}input,select{font:inherit;padding:5px 9px;border:1px solid var(--line);border-radius:7px;background:var(--card);color:var(--fg)}input{flex:1;min-width:180px}
+.tabs{display:flex;gap:6px;margin:4px 0 12px;border-bottom:1px solid var(--line);padding-bottom:8px}
+.tab{background:transparent;border-color:transparent;color:var(--mut);font-weight:600;padding:5px 12px}.tab:hover{color:var(--fg);border-color:var(--line)}
+.tab.on{background:var(--card);color:var(--fg);border-color:var(--line)}
+.hide{display:none!important}
+.stbl-wrap{overflow-x:auto;background:var(--card);border:1px solid var(--line);border-radius:10px;margin:8px 0 14px}
+.stbl{width:100%;border-collapse:collapse;font-size:12px}
+.stbl th,.stbl td{text-align:left;padding:8px 10px;border-bottom:1px solid var(--line);vertical-align:middle}
+.stbl th{font-weight:600;color:var(--mut);font-size:11px;text-transform:uppercase;letter-spacing:.03em}
+.stbl tr:last-child td{border-bottom:none}.stbl tbody tr{cursor:pointer}.stbl tbody tr:hover{background:color-mix(in srgb,var(--acc) 5%,transparent)}
+.stbl tbody tr.sel{background:color-mix(in srgb,var(--acc) 9%,transparent)}
+.scard{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px 16px;margin:10px 0;display:flex;flex-direction:column;gap:10px}
+.scard-hd{display:flex;justify-content:space-between;align-items:flex-start;gap:10px;flex-wrap:wrap}
+.sctrls{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:10px}
+.sctrl{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:8px 10px;display:flex;flex-direction:column;gap:5px;font-size:12px}
+.sctrl label{color:var(--mut);font-weight:500}
+.srules{border-top:1px solid var(--line);padding-top:8px;display:flex;flex-direction:column;gap:4px}
+.srule{display:flex;gap:8px;align-items:center;font-family:ui-monospace,Menlo,monospace;font-size:12px;padding:3px 0;border-bottom:1px dashed var(--line)}
+.srule:last-child{border-bottom:none}.sadd{display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-top:6px}
 </style></head><body><main>
 <div class="top">
  <div>
@@ -3447,6 +4057,11 @@ details.notices ul{margin:6px 0 2px 18px;padding:0;color:var(--mut);font-size:12
   <button id="refreshAll">Refresh all</button>
  </div>
 </div>
+<div class="tabs">
+ <button class="tab on" data-tab="overview">Overview &amp; Folders</button>
+ <button class="tab" data-tab="settings">Settings &amp; Permissions</button>
+</div>
+<div id="view-overview">
 <div id="updateBanner" class="ubanner"></div>
 <div id="warn"></div>
 <div class="sec"><b>Agents · versions &amp; usage</b><span class="mut" id="asub">Checking…</span></div>
@@ -3461,9 +4076,11 @@ details.notices ul{margin:6px 0 2px 18px;padding:0;color:var(--mut);font-size:12
  <button class="danger" id="prune">Forget all missing</button>
 </div>
 <div id="list"></div>
+</div>
+<div id="view-settings" class="hide"></div>
 </main><script>
 const T=new URLSearchParams(location.search).get('token');
-let S=null, U=null, V=null, F='all', TOOL='all', open=new Set(), UPD={};
+let S=null, U=null, V=null, F='all', TOOL='all', TAB='overview', STOOL='all', SQ='', open=new Set(), UPD={};
 const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const enc=s=>encodeURIComponent(s);
 async function api(u,b){const r=await fetch(u,{method:b?'POST':'GET',headers:{'X-Token':T,'Content-Type':'application/json'},body:b?JSON.stringify(b):undefined});const j=await r.json();if(!r.ok)throw new Error(j.error||r.status);return j}
@@ -3536,6 +4153,126 @@ function render(){if(!S)return;
    return `<div class="toolname">${esc(t.name)}</div>${mode}${global}${body||'<p class="mut">Nothing matches.</p>'}`;
  }).join('')||'<p class="mut">Nothing matches.</p>';
  renderAgents();
+ renderSettings();
+}
+function isRiskyVal(v, warnList){
+  if(!warnList||!warnList.length) return false;
+  return warnList.some(w=>String(w)===String(v));
+}
+function collectToolRules(t){
+  const out=[];
+  const pushFile=(f,scopeLbl)=>{
+    for(const [k,items] of Object.entries(f.rules||{})){
+      for(const r of items){
+        const text=typeof r==='string'?r:r.text;
+        const editable=typeof r==='string'?true:!!r.editable;
+        out.push({scope:scopeLbl,file:f.file,kind:k,text,editable});
+      }
+    }
+  };
+  for(const g of (t.globals||[])) pushFile(g,g.scope||'global');
+  for(const p of (t.projects||[])){
+    const base=(p.path.split(/[\\/]/).filter(Boolean).pop())||p.path;
+    for(const f of (p.files||[])) pushFile(f,`${base} (${f.scope||'project'})`);
+    for(const leg of (p.legacy||[])) out.push({scope:base,file:'',kind:'legacy',text:leg,editable:false});
+  }
+  return out;
+}
+function renderSettings(){
+  const el=document.getElementById('view-settings');
+  if(!S||!el) return;
+  const sumCls=(v)=>/bypass|yolo|allow-all|always-approve|autopilot|danger|auto|off/i.test(String(v||''))?'t-wide':'t-ok';
+  const matrixRows=S.tools.map(t=>{
+    const st=t.settings||{};
+    const pr=t.privacy||{};
+    const rules=collectToolRules(t);
+    const allowN=rules.filter(r=>r.kind==='allow'||r.kind==='allowedUrls').length;
+    const guardN=rules.filter(r=>r.kind==='ask'||r.kind==='deny'||r.kind==='deniedUrls').length;
+    const trustN=t.projects.filter(p=>p.trusted&&p.exists).length;
+    const prCls=pr.status==='private'?'t-ok':(pr.status==='sharing'?'t-miss':(pr.status==='telemetry'?'t-wide':'t-no'));
+    const mCls=/bypass|yolo|allow-all|always-approve|autopilot|auto|^allow$/i.test(String(st.modeSummary||''))?'t-miss':'t-ok';
+    const sbCls=/off|danger/i.test(String(st.sandboxSummary||''))?'t-wide':'t-no';
+    return `<tr class="${STOOL===t.id?'sel':''}" data-strow="${t.id}">
+      <td><b>${esc(t.name)}</b></td>
+      <td><span class="tag ${mCls}">${esc(st.modeSummary||t.mode||'default')}</span></td>
+      <td><span class="tag ${sbCls}">${esc(st.sandboxSummary||'default')}</span></td>
+      <td><span class="tag ${prCls}">${esc(pr.label||'—')}</span></td>
+      <td>${allowN}</td>
+      <td>${guardN}</td>
+      <td>${trustN}</td>
+      <td><code style="font-size:11px">${esc(t.configPath||'')}</code></td>
+    </tr>`;
+  }).join('');
+
+  const filterBtns=['all',...S.tools.map(t=>t.id)].map(id=>{
+    const name=id==='all'?'All harnesses':S.tools.find(x=>x.id===id).name;
+    return `<button data-stool="${id}" class="${STOOL===id?'on':''}">${esc(name)}</button>`;
+  }).join('');
+
+  const sq=SQ.toLowerCase();
+  const shown=S.tools.filter(t=>STOOL==='all'||t.id===STOOL);
+  const cards=shown.map(t=>{
+    const st=t.settings||{};
+    const pr=t.privacy||{};
+    const prCls=pr.status==='private'?'t-ok':(pr.status==='sharing'?'t-miss':(pr.status==='telemetry'?'t-wide':'t-no'));
+    const privBtn=pr.portalUrl?`<button class="sm" data-priv="${t.id}">${esc(pr.portalLabel||'Privacy')} ↗</button>`:'';
+    const disBtn=pr.canDisableTelemetry?`<button class="sm pri" data-distelem="${t.id}">Disable telemetry</button>`:'';
+    const runTag=t.running?`<span class="tag t-ok">running</span>`:'';
+
+    const ctrls=(st.controls||[]).map(c=>{
+      const risky=isRiskyVal(c.value,c.warn);
+      const opts=c.type==='bool'
+        ? [['true','Enabled (On)'],['false','Disabled (Off)']].map(([v,lbl])=>`<option value="${v}" ${String(!!c.value).toLowerCase()===v?'selected':''}>${lbl}</option>`).join('')
+        : (c.options||[]).map(o=>`<option value="${esc(o)}" ${c.value===o?'selected':''}>${esc(o)}</option>`).join('');
+      return `<div class="sctrl">
+        <label>${esc(c.label)} ${risky?'<span class="tag t-wide">elevated</span>':''}</label>
+        <select data-set-tool="${t.id}" data-set-key="${esc(c.key)}">${opts}</select>
+      </div>`;
+    }).join('');
+    const ctrlsHtml=ctrls?`<div class="sctrls">${ctrls}</div>`:`<div class="mut" style="font-size:12px">${st.editable?'No editable global mode switches exposed for this harness.':'Config file is non-JSON or read-only — edit file manually.'}</div>`;
+
+    const allRules=collectToolRules(t).filter(r=>!sq||r.text.toLowerCase().includes(sq)||r.kind.toLowerCase().includes(sq)||r.scope.toLowerCase().includes(sq)||t.name.toLowerCase().includes(sq));
+    const rHtml=allRules.length?allRules.map(r=>{
+      const rmBtn=r.editable?`<button class="danger sm" data-rm="1" data-rtool="${enc(t.id)}" data-file="${enc(r.file)}" data-kind="${enc(r.kind)}" data-rule="${enc(r.text)}">remove</button>`:'';
+      const kCls=r.kind==='allow'||r.kind==='allowedUrls'?'t-ok':(r.kind==='deny'||r.kind==='deniedUrls'?'t-miss':(r.kind==='ask'?'t-wide':'t-no'));
+      return `<div class="srule"><span class="tag ${kCls}">${esc(r.kind)}</span><span class="tag t-no">${esc(r.scope)}</span><span style="flex:1;word-break:break-all">${esc(r.text)}</span>${rmBtn}</div>`;
+    }).join(''):`<div class="mut" style="font-size:12px">${sq?'No matching rules.':'No explicit rules configured.'}</div>`;
+
+    const addKinds=st.addRuleKinds||[];
+    const addHtml=addKinds.length?`<div class="sadd">
+      <select data-akind="${t.id}">${addKinds.map(k=>`<option value="${esc(k)}">${esc(k)}</option>`).join('')}</select>
+      <input data-arule="${t.id}" placeholder="${esc(st.rulePlaceholder||'Add rule…')}">
+      <button class="pri sm" data-addrule="${t.id}">Add rule</button>
+    </div>`:'';
+
+    return `<div class="scard">
+      <div class="scard-hd">
+        <div><b style="font-size:15px">${esc(t.name)}</b> ${runTag} <span class="tag ${prCls}">${esc(pr.label||'')}</span>
+          <div class="mut" style="font-size:11px;margin-top:2px"><code>${esc(t.configPath||'')}</code></div>
+        </div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap">${disBtn}${privBtn}</div>
+      </div>
+      ${ctrlsHtml}
+      <div class="srules">
+        <div style="font-size:12px;font-weight:600;margin-bottom:4px">Permissions &amp; rules (${allRules.length})</div>
+        ${rHtml}
+        ${addHtml}
+      </div>
+    </div>`;
+  }).join('');
+
+  el.innerHTML=`
+    <div class="sec"><b>All harnesses · centralized permissions summary</b><span class="mut">Click a row to filter</span></div>
+    <div class="stbl-wrap"><table class="stbl">
+      <thead><tr><th>Harness</th><th>Mode</th><th>Sandbox</th><th>Data / Privacy</th><th>Allow</th><th>Ask / Deny</th><th>Trusted</th><th>Primary Config</th></tr></thead>
+      <tbody>${matrixRows}</tbody>
+    </table></div>
+    <div class="bar">${filterBtns}<input id="sq" value="${esc(SQ)}" placeholder="Filter rules across all harnesses…"></div>
+    ${cards}`;
+  const sqInput=document.getElementById('sq');
+  if(sqInput){
+    sqInput.oninput=e=>{SQ=e.target.value;const pos=e.target.selectionStart;renderSettings();const r=document.getElementById('sq');if(r){r.focus();r.setSelectionRange(pos,pos);}};
+  }
 }
 function barCls(pct){if(pct>=85)return 'bad';if(pct>=50)return 'warn';return ''}
 function renderAgents(){
@@ -3645,6 +4382,17 @@ async function runUpdate(toolId, skipConfirm){
  load();
 }
 document.addEventListener('click',async e=>{const t=e.target;
+ if(t.dataset.tab){
+   TAB=t.dataset.tab;
+   document.querySelectorAll('.tab').forEach(b=>b.classList.toggle('on',b.dataset.tab===TAB));
+   document.getElementById('view-overview').classList.toggle('hide',TAB!=='overview');
+   document.getElementById('view-settings').classList.toggle('hide',TAB!=='settings');
+   if(TAB==='settings') renderSettings();
+   return;
+ }
+ if(t.dataset.stool){STOOL=t.dataset.stool;return renderSettings()}
+ const stRow=t.closest('tr[data-strow]');
+ if(stRow){const id=stRow.dataset.strow;STOOL=(STOOL===id?'all':id);return renderSettings()}
  if(t.id==='refreshUsage'){return loadUsage()}
  if(t.id==='refreshVersions'){return loadVersions()}
  if(t.id==='refreshAll'){load();loadUsage();loadVersions();return}
@@ -3692,8 +4440,18 @@ document.addEventListener('click',async e=>{const t=e.target;
       for(const g of groups) await api('/api/forget',g); load();
     } return;
   }
+  if(t.dataset.addrule){
+    const id=t.dataset.addrule;
+    const kEl=document.querySelector(`select[data-akind="${id}"]`);
+    const rEl=document.querySelector(`input[data-arule="${id}"]`);
+    const kind=kEl?kEl.value:'', rule=rEl?rEl.value.trim():'';
+    if(!rule) return;
+    await api('/api/add_rule',{tool:id,kind,rule});
+    load();
+    return;
+  }
   if(t.dataset.rm){
-    const row=t.closest('.row'); const tool=row&&row.dataset.tool?row.dataset.tool:(TOOL==='all'?null:TOOL);
+    const row=t.closest('.row'); const tool=t.dataset.rtool?decodeURIComponent(t.dataset.rtool):(row&&row.dataset.tool?row.dataset.tool:(TOOL==='all'?null:TOOL));
     const file=decodeURIComponent(t.dataset.file), kind=decodeURIComponent(t.dataset.kind), rule=decodeURIComponent(t.dataset.rule);
     const toolId=tool||S.tools.find(x=>x.globals.some(g=>g.file===file)||x.projects.some(p=>(p.files||[]).some(f=>f.file===file))).id;
     if(confirm('Remove '+kind+' rule\n'+rule+'\nfrom '+file+'?')){await api('/api/remove_rule',{tool:toolId,file,kind,rule});load()}
@@ -3733,6 +4491,28 @@ document.addEventListener('click',async e=>{const t=e.target;
   }
   if(t.closest('.head')){const key=tool?tool+'::'+p:p; open.has(key)?open.delete(key):open.add(key); row.classList.toggle('open')}
  }catch(err){alert(err.message)}});
+document.addEventListener('change',async e=>{
+  const t=e.target;
+  if(!t.dataset||!t.dataset.setTool) return;
+  const tool=t.dataset.setTool, key=t.dataset.setKey;
+  const sTool=S&&S.tools?S.tools.find(x=>x.id===tool):null;
+  const ctrl=sTool&&sTool.settings&&sTool.settings.controls?sTool.settings.controls.find(c=>c.key===key):null;
+  let val=t.value;
+  if(ctrl&&ctrl.type==='bool') val=(val==='true');
+  if(ctrl&&isRiskyVal(val,ctrl.warn)){
+    if(!confirm(`Change ${sTool.name} "${ctrl.label}" to "${val}"?\n\nThis reduces confirmation or safety restrictions.`)){
+      renderSettings();
+      return;
+    }
+  }
+  try{
+    await api('/api/set_setting',{tool,key,value:val});
+    load();
+  }catch(err){
+    alert(err.message);
+    renderSettings();
+  }
+});
 document.getElementById('q').oninput=render;load();loadUsage();loadVersions();setInterval(()=>{if(!document.hidden)load()},10000);addEventListener('focus',load);
 </script></body></html>"""
 
@@ -3806,6 +4586,10 @@ def start_server(monitor: Monitor, port: int = 0):
                     changed = monitor.open_privacy(body["tool"])
                 elif p == "/api/disable_telemetry":
                     changed = monitor.disable_telemetry(body["tool"])
+                elif p == "/api/set_setting":
+                    changed = monitor.set_setting(body["tool"], body["key"], body["value"])
+                elif p == "/api/add_rule":
+                    changed = monitor.add_rule(body["tool"], body["kind"], body["rule"])
                 elif p == "/api/update":
                     res = monitor.update_tool(body["tool"])
                     return self._send(200, json.dumps(res))
