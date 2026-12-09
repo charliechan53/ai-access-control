@@ -1599,6 +1599,7 @@ def _uri_key_from_item(item: dict):
 class ClaudeTool:
     id = "claude"
     name = "Claude Code"
+    _cli_name = "claude"
 
     def __init__(self, home: Path, backups: Backups):
         self.home = home
@@ -1678,9 +1679,12 @@ class ClaudeTool:
                 )
             elif sys.platform == "win32":
                 has_app = _win_app_exe(self.id) is not None
+        cli_name = getattr(self, "_cli_name", None)
+        installed = bool(has_app or (cli_name and _find_cli(cli_name, self.home)))
         return {
             "id": self.id,
             "name": self.name,
+            "installed": installed,
             "configPath": config_path,
             "running": bool(running),
             "mode": mode,
@@ -2029,6 +2033,7 @@ class ClaudeTool:
 class GrokTool:
     id = "grok"
     name = "Grok"
+    _cli_name = "grok"
 
     def __init__(self, home: Path, backups: Backups):
         self.home = home
@@ -2479,6 +2484,7 @@ class GrokTool:
 class AntigravityTool:
     id = "antigravity"
     name = "Antigravity"
+    _cli_name = "agy"
 
     def __init__(self, home: Path, backups: Backups):
         self.home = home
@@ -2918,6 +2924,7 @@ class AntigravityTool:
 class CodexTool:
     id = "codex"
     name = "GPT (Codex)"
+    _cli_name = "codex"
 
     def __init__(self, home: Path, backups: Backups):
         self.home = home
@@ -3201,6 +3208,7 @@ class CodexTool:
 class OpenCodeTool:
     id = "opencode"
     name = "OpenCode"
+    _cli_name = "opencode"
 
     def __init__(self, home: Path, backups: Backups):
         self.home = home
@@ -3767,6 +3775,7 @@ class OpenCodeTool:
 class VSCodeTool:
     id = "vscode"
     name = "VS Code"
+    _cli_name = "code"
 
     def __init__(self, home: Path, backups: Backups):
         self.home = home
@@ -4400,6 +4409,7 @@ class VSCodeTool:
 class CopilotTool:
     id = "copilot"
     name = "Copilot CLI"
+    _cli_name = "copilot"
 
     def __init__(self, home: Path, backups: Backups):
         self.home = home
@@ -5043,6 +5053,7 @@ _OLLAMA_SAFE_SQL_COLS = {k: k for k in _OLLAMA_BOOL_COLS}
 class OllamaTool:
     id = "ollama"
     name = "Ollama"
+    _cli_name = "ollama"
 
     def __init__(self, home: Path, backups: Backups):
         self.home = home
@@ -5411,6 +5422,7 @@ class OllamaTool:
 class OMLXTool:
     id = "omlx"
     name = "oMLX"
+    _cli_name = "omlx"
 
     def __init__(self, home: Path, backups: Backups):
         self.home = home
@@ -5682,6 +5694,7 @@ class OMLXTool:
 class GeminiCLITool:
     id = "gemini"
     name = "Gemini CLI"
+    _cli_name = "gemini"
 
     def __init__(self, home: Path, backups: Backups):
         self.home = home
@@ -6055,6 +6068,7 @@ class GeminiCLITool:
 class CursorTool:
     id = "cursor"
     name = "Cursor"
+    _cli_name = "cursor"
 
     def __init__(self, home: Path, backups: Backups):
         self.home = home
@@ -6360,6 +6374,7 @@ class CursorTool:
 class LMStudioTool:
     id = "lmstudio"
     name = "LM Studio"
+    _cli_name = "lms"
 
     def __init__(self, home: Path, backups: Backups):
         self.home = home
@@ -7048,7 +7063,7 @@ details.notices ul{margin:6px 0 2px 18px;padding:0;color:var(--mut);font-size:12
 <div id="view-overview">
 <div id="updateBanner" class="ubanner"></div>
 <div id="warn"></div>
-<div class="sec"><b>Agents · versions &amp; usage</b><div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><button class="sm" id="toggleUninst">Hide not-installed</button><span class="mut" id="asub">Checking…</span></div></div>
+<div class="sec"><b>Agents · versions &amp; usage</b><div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><button class="sm" id="toggleUninst">Show not-installed</button><span class="mut" id="asub">Checking…</span></div></div>
 <div class="ugrid" id="agents"></div>
 <div class="sec"><b>Folder access &amp; rules</b><div class="stat-row" id="stats"></div></div>
 <div class="bar" id="tools"></div>
@@ -7065,7 +7080,12 @@ details.notices ul{margin:6px 0 2px 18px;padding:0;color:var(--mut);font-size:12
 <div id="view-harnesses" class="hide"></div>
 </main><script>
 const T=new URLSearchParams(location.search).get('token');
-let S=null, U=null, V=null, I=null, F='all', TOOL='all', TAB='overview', STOOL='all', SQ='', HIDE_UNINST=false, open=new Set(), UPD={}, HACT={}, SYNC_POL={approval:'balanced',sandbox:'on',privacy:'max'}, SYNC_SCOPE='active', SYNC_PREV=null, SYNC_MSG=null, SYNC_BUSY=false;
+let S=null, U=null, V=null, I=null, F='all', TOOL='all', TAB='overview', STOOL='all', SQ='', HIDE_UNINST=true, open=new Set(), UPD={}, HACT={}, SYNC_POL={approval:'balanced',sandbox:'on',privacy:'max'}, SYNC_SCOPE='active', SYNC_PREV=null, SYNC_MSG=null, SYNC_BUSY=false;
+const isToolInstalled=id=>{
+  if(I&&I.tools){const h=I.tools.find(x=>x.id===id);if(h)return h.installed!==false;}
+  if(S&&S.tools){const s=S.tools.find(x=>x.id===id);if(s)return s.installed!==false;}
+  return true;
+};
 const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const enc=s=>encodeURIComponent(s);
 async function api(u,b){const r=await fetch(u,{method:b?'POST':'GET',headers:{'X-Token':T,'Content-Type':'application/json'},body:b?JSON.stringify(b):undefined});const j=await r.json();if(!r.ok)throw new Error(j.error||r.status);return j}
@@ -7097,21 +7117,27 @@ function renderWarnings(tools){
   document.getElementById('warn').innerHTML=urgent.join('')+nHtml;
 }
 function render(){if(!S)return;
- const tu=document.getElementById('toggleUninst');if(tu)tu.classList.toggle('on',HIDE_UNINST);
- const isInst=id=>{if(!HIDE_UNINST||TOOL===id||!I||!I.tools)return true;const h=I.tools.find(x=>x.id===id);return !h||h.installed!==false;};
- const tools=S.tools.filter(t=>(TOOL==='all'||t.id===TOOL)&&isInst(t.id));
+ if(HIDE_UNINST&&TOOL!=='all'&&!isToolInstalled(TOOL)) TOOL='all';
+ const visTools=HIDE_UNINST?S.tools.filter(t=>isToolInstalled(t.id)):S.tools;
+ const hiddenN=S.tools.length-S.tools.filter(t=>isToolInstalled(t.id)).length;
+ const tu=document.getElementById('toggleUninst');
+ if(tu){
+   tu.classList.toggle('on',!HIDE_UNINST);
+   tu.textContent=HIDE_UNINST?(hiddenN?`Show not-installed (${hiddenN} hidden)`:'Show not-installed'):'Hide not-installed';
+ }
+ const tools=visTools.filter(t=>TOOL==='all'||t.id===TOOL);
  document.getElementById('sub').textContent='Refreshed '+S.scannedAt+' · backups '+S.backupDir;
- renderWarnings(S.tools);
- const all=S.tools.flatMap(t=>t.projects);
+ renderWarnings(visTools);
+ const all=visTools.flatMap(t=>t.projects);
  const shown=tools.flatMap(t=>t.projects);
  document.getElementById('stats').innerHTML=[
   ['Folders',all.length],
   ['Trusted',all.filter(p=>p.trusted&&p.exists).length],
   ['Missing',all.filter(p=>!p.exists).length],
   ['Wide',all.filter(p=>p.wide&&p.trusted).length],
-  ['Rules',S.tools.reduce((a,t)=>a+t.projects.reduce((b,p)=>b+nRules(p.files),0)+nRules(t.globals),0)]
+  ['Rules',visTools.reduce((a,t)=>a+t.projects.reduce((b,p)=>b+nRules(p.files),0)+nRules(t.globals),0)]
  ].map(([a,b])=>`<span class="stat-pill"><b>${b}</b><span class="mut">${a}</span></span>`).join('');
- document.getElementById('tools').innerHTML=['all',...S.tools.map(t=>t.id)].map(id=>{
+ document.getElementById('tools').innerHTML=['all',...visTools.map(t=>t.id)].map(id=>{
    const name=id==='all'?'All tools':S.tools.find(t=>t.id===id).name;
    return `<button data-tool="${id}" class="${TOOL===id?'on':''}">${esc(name)}</button>`;
  }).join('');
@@ -7169,8 +7195,9 @@ function collectToolRules(t){
 function renderSettings(){
   const el=document.getElementById('view-settings');
   if(!S||!el) return;
-  const isInst=id=>{if(!HIDE_UNINST||STOOL===id||!I||!I.tools)return true;const h=I.tools.find(x=>x.id===id);return !h||h.installed!==false;};
-  const visTools=S.tools.filter(t=>isInst(t.id));
+  if(HIDE_UNINST&&STOOL!=='all'&&!isToolInstalled(STOOL)) STOOL='all';
+  const visTools=HIDE_UNINST?S.tools.filter(t=>isToolInstalled(t.id)):S.tools;
+  const hiddenN=S.tools.length-S.tools.filter(t=>isToolInstalled(t.id)).length;
   const sumCls=(v)=>/bypass|yolo|allow-all|always-approve|autopilot|danger|auto|off/i.test(String(v||''))?'t-wide':'t-ok';
   const matrixRows=visTools.map(t=>{
     const st=t.settings||{};
@@ -7316,7 +7343,7 @@ function renderSettings(){
 
   el.innerHTML=`
     ${syncCard}
-    <div class="sec"><b>All harnesses · centralized permissions summary</b><div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><button class="sm ${HIDE_UNINST?'on':''}" id="toggleUninstSettings">Hide not-installed</button><span class="mut">Click a row to filter</span></div></div>
+    <div class="sec"><b>All harnesses · centralized permissions summary</b><div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><button class="sm ${!HIDE_UNINST?'on':''}" id="toggleUninstSettings">${HIDE_UNINST?(hiddenN?`Show not-installed (${hiddenN} hidden)`:'Show not-installed'):'Hide not-installed'}</button><span class="mut">Click a row to filter</span></div></div>
     <div class="stbl-wrap"><table class="stbl">
       <thead><tr><th>Harness</th><th>Mode</th><th>Sandbox</th><th>Data / Privacy</th><th>Allow</th><th>Ask / Deny</th><th>Trusted</th><th>Primary Config</th></tr></thead>
       <tbody>${matrixRows}</tbody>
@@ -7350,8 +7377,11 @@ function renderAgents(){
 
  const sList=(S&&S.tools)||[];
  const ids=sList.length?sList.map(x=>x.id):((V&&V.tools)||[]).map(x=>x.id);
- const isInst=id=>{if(!HIDE_UNINST||TOOL===id||!I||!I.tools)return true;const h=I.tools.find(x=>x.id===id);return !h||h.installed!==false;};
- const shownIds=ids.filter(id=>(TOOL==='all'||id===TOOL)&&isInst(id));
+ const shownIds=ids.filter(id=>(!HIDE_UNINST||isToolInstalled(id))&&(TOOL==='all'||id===TOOL));
+ if(!shownIds.length){
+   document.getElementById('agents').innerHTML='<p class="mut">No installed harnesses detected. Open <b>Harness Manager</b> to install one.</p>';
+   return;
+ }
  document.getElementById('agents').innerHTML=shownIds.map(id=>{
    const s=sList.find(x=>x.id===id)||{};
    const v=(V&&V.tools?V.tools.find(x=>x.id===id):null)||{};
