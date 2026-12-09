@@ -1,6 +1,6 @@
 # AI Access Monitor
 
-Local folder trust, permission, usage-quota, model-training/telemetry privacy, and CLI version/update dashboard for coding agents on macOS:
+Local folder trust, permission, usage-quota, model-training/telemetry privacy, centralized settings, and harness install/update/uninstall dashboard for coding agents on macOS and Windows:
 
 - **Claude Code** (`~/.claude.json`, `~/.claude/settings*.json`, `<folder>/.claude/settings*.json`)
 - **Grok** (`~/.grok/trusted_folders.toml`, `~/.grok/sessions/`, `~/.grok/config.toml`)
@@ -61,6 +61,7 @@ Pushing a version tag (`v*`) triggers the GitHub Actions release workflow to bui
 /opt/homebrew/bin/python3 cc_trust.py --usage
 /opt/homebrew/bin/python3 cc_trust.py --versions
 /opt/homebrew/bin/python3 cc_trust.py --privacy
+/opt/homebrew/bin/python3 cc_trust.py --installs
 /opt/homebrew/bin/python3 cc_trust.py --list --tool opencode
 /opt/homebrew/bin/python3 cc_trust.py --prune
 ```

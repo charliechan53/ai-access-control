@@ -497,6 +497,7 @@ def _find_cli(name: str, home: Path):
             dirs.append(Path(os.environ["APPDATA"]) / "npm")
         if os.environ.get("LOCALAPPDATA"):
             dirs.append(Path(os.environ["LOCALAPPDATA"]) / "Programs" / "Microsoft VS Code" / "bin")
+            dirs.append(Path(os.environ["LOCALAPPDATA"]) / "Microsoft" / "WinGet" / "Links")
         for d in dirs:
             for ext in (".exe", ".cmd", ".bat"):
                 cand = d / f"{name}{ext}"
@@ -732,6 +733,337 @@ def _run_update_cmd(tool, cmd: list[str], timeout: int = 180):
         "version": after_info,
         "output": output,
     }
+
+
+def _detect_pkg_managers(home: Path) -> dict[str, str | None]:
+    return {
+        "npm": _find_cli("npm", home),
+        "brew": _find_cli("brew", home) if sys.platform != "win32" else None,
+        "winget": _find_cli("winget", home) if sys.platform == "win32" else None,
+    }
+
+
+def _detect_install_method(
+    cli_path: str | None,
+    home: Path,
+    npm_pkg: str | None = None,
+    brew_cask: str | None = None,
+    brew_formula: str | None = None,
+    winget_id: str | None = None,
+) -> tuple[str, str | None, str | None]:
+    if not cli_path:
+        return "none", None, None
+    p = Path(cli_path)
+    try:
+        resolved = str(p.resolve())
+    except OSError:
+        resolved = str(p)
+    lp = str(p).replace("\\", "/").lower()
+    lr = resolved.replace("\\", "/").lower()
+    if "/caskroom/" in lr:
+        after = resolved.replace("\\", "/").split("/Caskroom/", 1)[-1]
+        if after == resolved.replace("\\", "/"):
+            after = lr.split("/caskroom/", 1)[-1]
+        cask = after.split("/", 1)[0] or brew_cask
+        return "brew-cask", resolved, cask
+    if "/cellar/" in lr:
+        after = resolved.replace("\\", "/").split("/Cellar/", 1)[-1]
+        if after == resolved.replace("\\", "/"):
+            after = lr.split("/cellar/", 1)[-1]
+        formula = after.split("/", 1)[0] or brew_formula
+        return "brew", resolved, formula
+    if (
+        "/node_modules/" in lr
+        or "/appdata/roaming/npm/" in lp
+        or "/npm/" in lp
+        or (
+            sys.platform == "win32"
+            and lp.endswith((".cmd", ".ps1"))
+            and npm_pkg
+            and (p.parent / "node_modules" / Path(*npm_pkg.split("/"))).exists()
+        )
+    ):
+        return "npm", resolved, npm_pkg
+    if sys.platform == "win32" and ("/microsoft/winget/links/" in lp or "/microsoft/winget/packages/" in lr):
+        return "winget", resolved, winget_id
+    if "/applications/" in lr or ".app/" in lr or "/microsoft vs code/" in lr:
+        return "app", resolved, None
+    try:
+        home_res = home.resolve()
+        for cand in (p, Path(resolved)):
+            cand_norm = cand.parent.resolve() / cand.name if cand.is_symlink() else cand.resolve()
+            if cand_norm.is_relative_to(home_res):
+                return "native", resolved, None
+    except OSError:
+        pass
+    return "other", resolved, None
+
+
+_CONFIG_EXTS = {".json", ".jsonc", ".toml", ".db", ".sqlite", ".yaml", ".yml", ".jsonl"}
+_PROTECTED_DIR_NAMES = {"sessions", "projects", "session-state", "backups"}
+
+
+def _is_safe_native_binary_path(path: Path, home: Path, allowed_rel_roots: tuple[tuple[str, ...], ...]) -> bool:
+    try:
+        home_res = home.resolve()
+        parent_res = path.parent.resolve()
+        cand_norm = parent_res / path.name
+    except OSError:
+        return False
+    if cand_norm.suffix.lower() in _CONFIG_EXTS or cand_norm.name.lower() in _PROTECTED_DIR_NAMES:
+        return False
+    for rel in allowed_rel_roots:
+        root = home_res.joinpath(*rel)
+        if cand_norm != root and cand_norm.is_relative_to(root):
+            return True
+    return False
+
+
+def _remove_native_paths(
+    paths: list[Path],
+    home: Path,
+    allowed_rel_roots: tuple[tuple[str, ...], ...],
+) -> tuple[list[str], list[str]]:
+    validated: list[Path] = []
+    for p in paths:
+        if not _is_safe_native_binary_path(p, home, allowed_rel_roots):
+            raise PermissionError(f"Refusing to delete path outside allowed binary directories: {p}")
+        validated.append(p)
+    removed: list[str] = []
+    skipped: list[str] = []
+    for p in validated:
+        if not (p.exists() or p.is_symlink()):
+            skipped.append(str(p))
+            continue
+        if p.is_dir() and not p.is_symlink():
+            shutil.rmtree(p)
+        else:
+            p.unlink()
+        removed.append(str(p))
+    return removed, skipped
+
+
+def _run_pkg_cmd(cmd: list[str], timeout: int = 240) -> tuple[bool, str]:
+    try:
+        proc = subprocess.run(_cmd_args(cmd), capture_output=True, text=True, timeout=timeout, **_SUBPROC_KW)
+        raw = ANSI_RE.sub("", (proc.stdout or "") + "\n" + (proc.stderr or ""))
+        lines = [ln.strip() for ln in re.split(r"[\r\n]+", raw) if ln.strip()]
+        output = "\n".join(lines[-10:]) if lines else f"exit {proc.returncode}"
+        return proc.returncode == 0, output
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return False, str(e)
+
+
+def _install_pack(
+    tool,
+    installed: bool,
+    method: str,
+    cli_path: str | None,
+    resolved_path: str | None,
+    can_install: bool,
+    install_cmd: str | None,
+    can_uninstall: bool,
+    uninstall_cmd: str | None,
+    uninstall_paths: list[str] | None = None,
+    note: str | None = None,
+    config_dir: str | None = None,
+    config_exists: bool = False,
+    running: bool = False,
+) -> dict:
+    return {
+        "id": tool.id,
+        "name": tool.name,
+        "installed": bool(installed),
+        "method": method,
+        "cliPath": cli_path,
+        "resolvedPath": resolved_path,
+        "canInstall": bool(can_install),
+        "installCmd": install_cmd,
+        "canUninstall": bool(can_uninstall),
+        "uninstallCmd": uninstall_cmd,
+        "uninstallPaths": list(uninstall_paths or []),
+        "note": note,
+        "configDir": config_dir,
+        "configExists": bool(config_exists),
+        "running": bool(running),
+    }
+
+
+def _cli_uninstall_plan(
+    tool,
+    cli: str | None,
+    method: str,
+    detail: str | None,
+    pm: dict,
+    npm_pkg: str | None,
+    brew_cask: str | None,
+    brew_formula: str | None,
+    winget_id: str | None,
+    native_roots: tuple[tuple[str, ...], ...],
+    extra_native_paths: list[Path] | None = None,
+):
+    if not cli:
+        return False, None, None, [], None
+    if method == "npm" and pm.get("npm") and npm_pkg:
+        return True, f"npm uninstall -g {npm_pkg}", [pm["npm"], "uninstall", "-g", npm_pkg], [], None
+    if method == "brew-cask" and pm.get("brew"):
+        cask = detail or brew_cask
+        if cask:
+            return True, f"brew uninstall --cask {cask}", [pm["brew"], "uninstall", "--cask", cask], [], None
+    if method == "brew" and pm.get("brew"):
+        formula = detail or brew_formula
+        if formula:
+            return True, f"brew uninstall {formula}", [pm["brew"], "uninstall", formula], [], None
+    if method == "winget" and pm.get("winget") and winget_id:
+        return (
+            True,
+            f"winget uninstall --id {winget_id} -e --silent",
+            [pm["winget"], "uninstall", "--id", winget_id, "-e", "--silent"],
+            [],
+            None,
+        )
+    if method == "native":
+        raw_cands = [Path(cli)]
+        try:
+            if Path(cli).is_symlink():
+                raw_cands.append(Path(cli).resolve())
+        except OSError:
+            pass
+        for ep in extra_native_paths or []:
+            if ep.exists() or ep.is_symlink():
+                raw_cands.append(ep)
+        paths: list[Path] = []
+        seen: set[str] = set()
+        for cand in raw_cands:
+            if _is_safe_native_binary_path(cand, tool.home, native_roots):
+                s = str(cand)
+                if s not in seen:
+                    seen.add(s)
+                    paths.append(cand)
+        if paths:
+            return True, f"Remove native {tool.name} binary (keeps config & history)", None, paths, None
+    if sys.platform == "win32" and method == "other" and pm.get("winget") and winget_id:
+        return (
+            True,
+            f"winget uninstall --id {winget_id} -e --silent",
+            [pm["winget"], "uninstall", "--id", winget_id, "-e", "--silent"],
+            [],
+            None,
+        )
+    return False, None, None, [], f"Installed at {cli} — remove manually or via its package manager."
+
+
+def _finish_install_action(tool, action: str, ok: bool, output: str) -> dict:
+    return {
+        "tool": tool.id,
+        "action": action,
+        "ok": bool(ok),
+        "output": output,
+        "install": tool.install_info(),
+        "version": tool.version_info(),
+    }
+
+
+def _cli_install_plan(
+    tool,
+    cli_name: str,
+    config_dir: Path,
+    running: bool,
+    npm_pkg: str | None = None,
+    brew_cask: str | None = None,
+    brew_formula: str | None = None,
+    winget_id: str | None = None,
+    native_roots: tuple[tuple[str, ...], ...] = (),
+    extra_native_paths: list[Path] | None = None,
+    can_auto_install: bool = True,
+    no_install_note: str | None = None,
+    install_order: tuple[str, ...] = ("npm", "brew-cask", "brew", "winget"),
+):
+    cli = _find_cli(cli_name, tool.home)
+    pm = _detect_pkg_managers(tool.home)
+    method, resolved, detail = _detect_install_method(
+        cli, tool.home, npm_pkg=npm_pkg, brew_cask=brew_cask, brew_formula=brew_formula, winget_id=winget_id
+    )
+    can_install = False
+    install_cmd = None
+    install_argv = None
+    note = None
+
+    if not cli:
+        if not can_auto_install:
+            note = no_install_note
+        else:
+            for src in install_order:
+                if src == "winget" and sys.platform == "win32" and pm.get("winget") and winget_id:
+                    can_install = True
+                    install_cmd = f"winget install --id {winget_id} -e --accept-package-agreements --accept-source-agreements"
+                    install_argv = [pm["winget"], "install", "--id", winget_id, "-e", "--accept-package-agreements", "--accept-source-agreements"]
+                    break
+                if src == "npm" and pm.get("npm") and npm_pkg:
+                    can_install = True
+                    install_cmd = f"npm install -g {npm_pkg}"
+                    install_argv = [pm["npm"], "install", "-g", npm_pkg]
+                    break
+                if src == "brew-cask" and sys.platform != "win32" and pm.get("brew") and brew_cask:
+                    can_install = True
+                    install_cmd = f"brew install --cask {brew_cask}"
+                    install_argv = [pm["brew"], "install", "--cask", brew_cask]
+                    break
+                if src == "brew" and sys.platform != "win32" and pm.get("brew") and brew_formula:
+                    can_install = True
+                    install_cmd = f"brew install {brew_formula}"
+                    install_argv = [pm["brew"], "install", brew_formula]
+                    break
+            if not can_install:
+                note = f"No supported package manager detected for {tool.name}."
+
+    can_uninst, uninst_cmd, uninst_argv, native_paths, uninst_note = _cli_uninstall_plan(
+        tool, cli, method, detail, pm, npm_pkg, brew_cask, brew_formula, winget_id, native_roots, extra_native_paths
+    )
+    if cli and uninst_note:
+        note = uninst_note
+    pack = _install_pack(
+        tool,
+        installed=bool(cli),
+        method=method,
+        cli_path=cli,
+        resolved_path=resolved,
+        can_install=can_install,
+        install_cmd=install_cmd,
+        can_uninstall=can_uninst,
+        uninstall_cmd=uninst_cmd,
+        uninstall_paths=[str(p) for p in native_paths],
+        note=note,
+        config_dir=str(config_dir),
+        config_exists=config_dir.exists(),
+        running=running,
+    )
+    return pack, install_argv, uninst_argv, native_paths, native_roots
+
+
+def _exec_cli_install(tool, pack, install_argv) -> dict:
+    if pack["installed"]:
+        return _finish_install_action(tool, "install", True, f"{tool.name} is already installed.")
+    if not pack["canInstall"] or not install_argv:
+        raise RuntimeError(pack.get("note") or f"{tool.name} cannot be installed automatically.")
+    ok, output = _run_pkg_cmd(install_argv)
+    return _finish_install_action(tool, "install", ok, output)
+
+
+def _exec_cli_uninstall(tool, pack, uninst_argv, native_paths, native_roots) -> dict:
+    if not pack["installed"]:
+        return _finish_install_action(tool, "uninstall", True, f"{tool.name} is not installed.")
+    if not pack["canUninstall"]:
+        raise RuntimeError(pack.get("note") or f"{tool.name} cannot be uninstalled automatically.")
+    if uninst_argv:
+        ok, output = _run_pkg_cmd(uninst_argv)
+        return _finish_install_action(tool, "uninstall", ok, output)
+    if native_paths:
+        removed, skipped = _remove_native_paths(native_paths, tool.home, native_roots)
+        lines = [f"Removed: {p}" for p in removed] + [f"Skipped (missing): {p}" for p in skipped]
+        lines.append("Preserved config & session history.")
+        return _finish_install_action(tool, "uninstall", bool(removed), "\n".join(lines))
+    raise RuntimeError(f"No uninstall action available for {tool.name}.")
 
 
 # ---------- tools ----------
@@ -1135,6 +1467,31 @@ class ClaudeTool:
             items.append(rule)
         self.backups.write_json(f, data)
         return 1
+
+    def _install_plan(self):
+        return _cli_install_plan(
+            self,
+            "claude",
+            self.home / ".claude",
+            proc_running(("claude",)),
+            npm_pkg="@anthropic-ai/claude-code",
+            brew_cask="claude-code",
+            winget_id="Anthropic.ClaudeCode",
+            native_roots=((".local", "bin"), (".local", "share", "claude")),
+            extra_native_paths=[self.home / ".local" / "share" / "claude" / "versions"],
+            install_order=("winget", "npm", "brew-cask") if sys.platform == "win32" else ("npm", "brew-cask"),
+        )
+
+    def install_info(self):
+        return self._install_plan()[0]
+
+    def install(self):
+        pack, install_argv, _, _, _ = self._install_plan()
+        return _exec_cli_install(self, pack, install_argv)
+
+    def uninstall(self):
+        pack, _, uninst_argv, native_paths, native_roots = self._install_plan()
+        return _exec_cli_uninstall(self, pack, uninst_argv, native_paths, native_roots)
 
 
 class GrokTool:
@@ -1561,6 +1918,28 @@ class GrokTool:
         self.backups.write_text(self.config_file, updated)
         return 1
 
+    def _install_plan(self):
+        return _cli_install_plan(
+            self,
+            "grok",
+            self.home / ".grok",
+            proc_running(("grok", "Grok Bot")),
+            native_roots=((".local", "bin"), (".grok", "downloads")),
+            can_auto_install=False,
+            no_install_note="Install Grok CLI from xAI / Grok docs (private installer).",
+        )
+
+    def install_info(self):
+        return self._install_plan()[0]
+
+    def install(self):
+        pack, install_argv, _, _, _ = self._install_plan()
+        return _exec_cli_install(self, pack, install_argv)
+
+    def uninstall(self):
+        pack, _, uninst_argv, native_paths, native_roots = self._install_plan()
+        return _exec_cli_uninstall(self, pack, uninst_argv, native_paths, native_roots)
+
 
 class AntigravityTool:
     id = "antigravity"
@@ -1921,6 +2300,28 @@ class AntigravityTool:
         self.backups.write_json(self.settings_file, data, 0o600)
         return 1
 
+    def _install_plan(self):
+        return _cli_install_plan(
+            self,
+            "agy",
+            self.home / ".gemini" / "antigravity-cli",
+            proc_running(("agy", "antigravity", "antigravity-cli", "Antigravity")),
+            native_roots=((".local", "bin"), (".gemini", "antigravity-cli", "bin")),
+            can_auto_install=False,
+            no_install_note="Install Antigravity CLI from Google Antigravity.",
+        )
+
+    def install_info(self):
+        return self._install_plan()[0]
+
+    def install(self):
+        pack, install_argv, _, _, _ = self._install_plan()
+        return _exec_cli_install(self, pack, install_argv)
+
+    def uninstall(self):
+        pack, _, uninst_argv, native_paths, native_roots = self._install_plan()
+        return _exec_cli_uninstall(self, pack, uninst_argv, native_paths, native_roots)
+
 
 class CodexTool:
     id = "codex"
@@ -2176,6 +2577,30 @@ class CodexTool:
             raise ValueError(f"unknown Codex setting: {key}")
         self.backups.write_text(self.config_file, updated)
         return 1
+
+    def _install_plan(self):
+        return _cli_install_plan(
+            self,
+            "codex",
+            self.home / ".codex",
+            proc_running(("codex", "ChatGPT")),
+            npm_pkg="@openai/codex",
+            brew_cask="codex",
+            brew_formula="codex",
+            native_roots=((".local", "bin"), (".codex", "bin")),
+            install_order=("npm", "brew-cask"),
+        )
+
+    def install_info(self):
+        return self._install_plan()[0]
+
+    def install(self):
+        pack, install_argv, _, _, _ = self._install_plan()
+        return _exec_cli_install(self, pack, install_argv)
+
+    def uninstall(self):
+        pack, _, uninst_argv, native_paths, native_roots = self._install_plan()
+        return _exec_cli_uninstall(self, pack, uninst_argv, native_paths, native_roots)
 
 
 class OpenCodeTool:
@@ -2712,6 +3137,30 @@ class OpenCodeTool:
         self.backups.write_json(self.config_json, data)
         return 1
 
+    def _install_plan(self):
+        return _cli_install_plan(
+            self,
+            "opencode",
+            self.home / ".config" / "opencode",
+            proc_running(("opencode", "OpenCode")),
+            npm_pkg="opencode-ai",
+            brew_formula="opencode",
+            winget_id="SST.opencode",
+            native_roots=((".opencode", "bin"), (".local", "bin")),
+            install_order=("npm", "brew", "winget"),
+        )
+
+    def install_info(self):
+        return self._install_plan()[0]
+
+    def install(self):
+        pack, install_argv, _, _, _ = self._install_plan()
+        return _exec_cli_install(self, pack, install_argv)
+
+    def uninstall(self):
+        pack, _, uninst_argv, native_paths, native_roots = self._install_plan()
+        return _exec_cli_uninstall(self, pack, uninst_argv, native_paths, native_roots)
+
 
 class VSCodeTool:
     id = "vscode"
@@ -3241,6 +3690,103 @@ class VSCodeTool:
             items.append(rule)
         self.backups.write_json(self.agent_host_cfg, data)
         return 1
+
+    def _install_plan(self):
+        pm = _detect_pkg_managers(self.home)
+        app_path = None
+        if sys.platform == "darwin":
+            for cand in (Path("/Applications/Visual Studio Code.app"), self.home / "Applications" / "Visual Studio Code.app"):
+                if cand.exists():
+                    app_path = str(cand)
+                    break
+        elif sys.platform == "win32":
+            app_path = _win_app_exe("vscode")
+        cli = _find_cli("code", self.home)
+        installed = bool(app_path or cli)
+        primary_path = app_path or cli
+        resolved = primary_path
+        if primary_path:
+            try:
+                resolved = str(Path(primary_path).resolve())
+            except OSError:
+                resolved = primary_path
+
+        running = proc_running(("Code.exe",)) if sys.platform == "win32" else proc_running((), ("Visual Studio Code.app/Contents/MacOS/Code",))
+        method = "none"
+        can_install = False
+        install_cmd = None
+        install_argv = None
+        can_uninst = False
+        uninst_cmd = None
+        uninst_argv = None
+        note = None
+
+        if not installed:
+            if sys.platform == "win32" and pm.get("winget"):
+                can_install = True
+                install_cmd = "winget install --id Microsoft.VisualStudioCode -e --accept-package-agreements --accept-source-agreements"
+                install_argv = [pm["winget"], "install", "--id", "Microsoft.VisualStudioCode", "-e", "--accept-package-agreements", "--accept-source-agreements"]
+            elif sys.platform == "darwin" and pm.get("brew"):
+                can_install = True
+                install_cmd = "brew install --cask visual-studio-code"
+                install_argv = [pm["brew"], "install", "--cask", "visual-studio-code"]
+            else:
+                note = "Download from https://code.visualstudio.com"
+        else:
+            if sys.platform == "darwin":
+                cask_dirs = (
+                    Path("/opt/homebrew/Caskroom/visual-studio-code"),
+                    Path("/usr/local/Caskroom/visual-studio-code"),
+                )
+                if pm.get("brew") and any(d.exists() for d in cask_dirs):
+                    method = "brew-cask"
+                    can_uninst = True
+                    uninst_cmd = "brew uninstall --cask visual-studio-code"
+                    uninst_argv = [pm["brew"], "uninstall", "--cask", "visual-studio-code"]
+                else:
+                    method = "app"
+                    note = "Drag Visual Studio Code.app from /Applications to Trash to uninstall."
+            elif sys.platform == "win32":
+                method = "app"
+                if pm.get("winget"):
+                    can_uninst = True
+                    uninst_cmd = "winget uninstall --id Microsoft.VisualStudioCode -e --silent"
+                    uninst_argv = [pm["winget"], "uninstall", "--id", "Microsoft.VisualStudioCode", "-e", "--silent"]
+                    note = "Uses winget to uninstall VS Code (keeps settings in AppData/Roaming/Code)."
+                else:
+                    note = "Uninstall via Windows Settings -> Apps -> Visual Studio Code."
+            else:
+                method = "app"
+                note = "Remove VS Code via your OS package manager."
+
+        pack = _install_pack(
+            self,
+            installed=installed,
+            method=method,
+            cli_path=primary_path,
+            resolved_path=resolved,
+            can_install=can_install,
+            install_cmd=install_cmd,
+            can_uninstall=can_uninst,
+            uninstall_cmd=uninst_cmd,
+            uninstall_paths=[],
+            note=note,
+            config_dir=str(self.user_dir),
+            config_exists=self.user_dir.exists() or self.shared_db.exists(),
+            running=running,
+        )
+        return pack, install_argv, uninst_argv
+
+    def install_info(self):
+        return self._install_plan()[0]
+
+    def install(self):
+        pack, install_argv, _ = self._install_plan()
+        return _exec_cli_install(self, pack, install_argv)
+
+    def uninstall(self):
+        pack, _, uninst_argv = self._install_plan()
+        return _exec_cli_uninstall(self, pack, uninst_argv, [], ())
 
 
 class CopilotTool:
@@ -3835,6 +4381,30 @@ class CopilotTool:
         self.backups.write_json(self.settings_file, data)
         return 1
 
+    def _install_plan(self):
+        return _cli_install_plan(
+            self,
+            "copilot",
+            self.root,
+            proc_running(("copilot",)),
+            npm_pkg="@github/copilot",
+            brew_cask="copilot-cli",
+            winget_id="GitHub.Copilot",
+            native_roots=((".local", "bin"), (".copilot", "bin")),
+            install_order=("winget", "npm") if sys.platform == "win32" else ("brew-cask", "npm"),
+        )
+
+    def install_info(self):
+        return self._install_plan()[0]
+
+    def install(self):
+        pack, install_argv, _, _, _ = self._install_plan()
+        return _exec_cli_install(self, pack, install_argv)
+
+    def uninstall(self):
+        pack, _, uninst_argv, native_paths, native_roots = self._install_plan()
+        return _exec_cli_uninstall(self, pack, uninst_argv, native_paths, native_roots)
+
 
 class Monitor:
     def __init__(self, home: Path):
@@ -3917,9 +4487,39 @@ class Monitor:
         tool = self._tool(tool_id)
         lk = self.update_locks[tool.id]
         if not lk.acquire(blocking=False):
-            raise RuntimeError(f"Update already in progress for {tool.name}")
+            raise RuntimeError(f"Another operation is already in progress for {tool.name}")
         try:
             return tool.update()
+        finally:
+            lk.release()
+
+    def installs(self, tool_id=None):
+        tools = [self._tool(tool_id)] if tool_id else self.tools
+        pm = _detect_pkg_managers(self.home)
+        return {
+            "tools": [t.install_info() for t in tools],
+            "platform": sys.platform,
+            "pkgManagers": {k: bool(v) for k, v in pm.items()},
+            "checkedAt": time.strftime("%H:%M:%S"),
+        }
+
+    def install_tool(self, tool_id):
+        tool = self._tool(tool_id)
+        lk = self.update_locks[tool.id]
+        if not lk.acquire(blocking=False):
+            raise RuntimeError(f"Another operation is already in progress for {tool.name}")
+        try:
+            return tool.install()
+        finally:
+            lk.release()
+
+    def uninstall_tool(self, tool_id):
+        tool = self._tool(tool_id)
+        lk = self.update_locks[tool.id]
+        if not lk.acquire(blocking=False):
+            raise RuntimeError(f"Another operation is already in progress for {tool.name}")
+        try:
+            return tool.uninstall()
         finally:
             lk.release()
 
@@ -4045,6 +4645,12 @@ details.notices ul{margin:6px 0 2px 18px;padding:0;color:var(--mut);font-size:12
 .srules{border-top:1px solid var(--line);padding-top:8px;display:flex;flex-direction:column;gap:4px}
 .srule{display:flex;gap:8px;align-items:center;font-family:ui-monospace,Menlo,monospace;font-size:12px;padding:3px 0;border-bottom:1px dashed var(--line)}
 .srule:last-child{border-bottom:none}.sadd{display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-top:6px}
+.hgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:12px;margin-top:10px}
+.hcard{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px 16px;display:flex;flex-direction:column;gap:8px;justify-content:space-between}
+.hmeta{display:flex;flex-direction:column;gap:4px;font-size:12px}
+.hmeta-row{display:flex;gap:8px;align-items:baseline}.hmeta-k{width:76px;flex:none;color:var(--mut)}.hmeta-v{flex:1;word-break:break-all}
+.hout{margin:4px 0 0;padding:7px 9px;border-radius:7px;background:var(--bg);border:1px solid var(--line);font:11px/1.4 ui-monospace,Menlo,monospace;white-space:pre-wrap;word-break:break-word;max-height:130px;overflow:auto}
+.hinfo{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:8px 12px;font-size:12px;color:var(--mut);margin:8px 0}
 </style></head><body><main>
 <div class="top">
  <div>
@@ -4060,11 +4666,12 @@ details.notices ul{margin:6px 0 2px 18px;padding:0;color:var(--mut);font-size:12
 <div class="tabs">
  <button class="tab on" data-tab="overview">Overview &amp; Folders</button>
  <button class="tab" data-tab="settings">Settings &amp; Permissions</button>
+ <button class="tab" data-tab="harnesses">Harness Manager</button>
 </div>
 <div id="view-overview">
 <div id="updateBanner" class="ubanner"></div>
 <div id="warn"></div>
-<div class="sec"><b>Agents · versions &amp; usage</b><span class="mut" id="asub">Checking…</span></div>
+<div class="sec"><b>Agents · versions &amp; usage</b><div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><button class="sm" id="toggleUninst">Hide not-installed</button><span class="mut" id="asub">Checking…</span></div></div>
 <div class="ugrid" id="agents"></div>
 <div class="sec"><b>Folder access &amp; rules</b><div class="stat-row" id="stats"></div></div>
 <div class="bar" id="tools"></div>
@@ -4078,9 +4685,10 @@ details.notices ul{margin:6px 0 2px 18px;padding:0;color:var(--mut);font-size:12
 <div id="list"></div>
 </div>
 <div id="view-settings" class="hide"></div>
+<div id="view-harnesses" class="hide"></div>
 </main><script>
 const T=new URLSearchParams(location.search).get('token');
-let S=null, U=null, V=null, F='all', TOOL='all', TAB='overview', STOOL='all', SQ='', open=new Set(), UPD={};
+let S=null, U=null, V=null, I=null, F='all', TOOL='all', TAB='overview', STOOL='all', SQ='', HIDE_UNINST=false, open=new Set(), UPD={}, HACT={};
 const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const enc=s=>encodeURIComponent(s);
 async function api(u,b){const r=await fetch(u,{method:b?'POST':'GET',headers:{'X-Token':T,'Content-Type':'application/json'},body:b?JSON.stringify(b):undefined});const j=await r.json();if(!r.ok)throw new Error(j.error||r.status);return j}
@@ -4112,7 +4720,8 @@ function renderWarnings(tools){
   document.getElementById('warn').innerHTML=urgent.join('')+nHtml;
 }
 function render(){if(!S)return;
- const tools=S.tools.filter(t=>TOOL==='all'||t.id===TOOL);
+ const isInst=id=>{if(!HIDE_UNINST||TOOL===id||!I||!I.tools)return true;const h=I.tools.find(x=>x.id===id);return !h||h.installed!==false;};
+ const tools=S.tools.filter(t=>(TOOL==='all'||t.id===TOOL)&&isInst(t.id));
  document.getElementById('sub').textContent='Refreshed '+S.scannedAt+' · backups '+S.backupDir;
  renderWarnings(S.tools);
  const all=S.tools.flatMap(t=>t.projects);
@@ -4154,6 +4763,7 @@ function render(){if(!S)return;
  }).join('')||'<p class="mut">Nothing matches.</p>';
  renderAgents();
  renderSettings();
+ renderHarnesses();
 }
 function isRiskyVal(v, warnList){
   if(!warnList||!warnList.length) return false;
@@ -4296,7 +4906,8 @@ function renderAgents(){
 
  const sList=(S&&S.tools)||[];
  const ids=sList.length?sList.map(x=>x.id):((V&&V.tools)||[]).map(x=>x.id);
- const shownIds=ids.filter(id=>TOOL==='all'||id===TOOL);
+ const isInst=id=>{if(!HIDE_UNINST||TOOL===id||!I||!I.tools)return true;const h=I.tools.find(x=>x.id===id);return !h||h.installed!==false;};
+ const shownIds=ids.filter(id=>(TOOL==='all'||id===TOOL)&&isInst(id));
  document.getElementById('agents').innerHTML=shownIds.map(id=>{
    const s=sList.find(x=>x.id===id)||{};
    const v=(V&&V.tools?V.tools.find(x=>x.id===id):null)||{};
@@ -4355,10 +4966,122 @@ function renderAgents(){
    </div>`;
  }).join('');
 }
-let busy=false, uBusy=false, vBusy=false;
+let busy=false, uBusy=false, vBusy=false, iBusy=false;
 async function load(){if(busy)return;busy=true;try{S=await api('/api/state');render()}catch(e){document.getElementById('sub').textContent='Error: '+e.message}finally{busy=false}}
 async function loadUsage(){if(uBusy)return;uBusy=true;const btn=document.getElementById('refreshUsage');if(btn)btn.disabled=true;try{U=await api('/api/usage');renderAgents()}catch(e){document.getElementById('asub').textContent='Usage error: '+e.message}finally{uBusy=false;if(btn)btn.disabled=false}}
-async function loadVersions(){if(vBusy)return;vBusy=true;const btn=document.getElementById('refreshVersions');if(btn)btn.disabled=true;try{V=await api('/api/versions');renderAgents()}catch(e){document.getElementById('asub').textContent='Version error: '+e.message}finally{vBusy=false;if(btn)btn.disabled=false}}
+async function loadVersions(){if(vBusy)return;vBusy=true;const btn=document.getElementById('refreshVersions');if(btn)btn.disabled=true;try{V=await api('/api/versions');renderAgents();renderHarnesses()}catch(e){document.getElementById('asub').textContent='Version error: '+e.message}finally{vBusy=false;if(btn)btn.disabled=false}}
+async function loadInstalls(){if(iBusy)return;iBusy=true;const btn=document.getElementById('refreshInstalls');if(btn)btn.disabled=true;try{I=await api('/api/installs');renderHarnesses();renderAgents();render()}catch(e){const el=document.getElementById('view-harnesses');if(el&&TAB==='harnesses')el.innerHTML=`<p class="t-miss">Install check error: ${esc(e.message)}</p>`}finally{iBusy=false;if(btn)btn.disabled=false}}
+function renderHarnesses(){
+  const el=document.getElementById('view-harnesses');
+  if(!el) return;
+  if(!I){el.innerHTML='<p class="mut">Scanning harness installations…</p>';return;}
+  const tools=I.tools||[];
+  const instN=tools.filter(h=>h.installed).length;
+  const uninstN=tools.length-instN;
+  const availN=(V&&V.tools?V.tools:[]).filter(v=>v.updateAvailable&&v.canUpdate).length;
+  const plat=I.platform==='darwin'?'macOS':(I.platform==='win32'?'Windows':I.platform);
+  const pms=Object.entries(I.pkgManagers||{}).filter(([,ok])=>ok).map(([k])=>k).join(', ')||'none';
+  const mLabel=m=>({npm:'npm','brew-cask':'brew cask',brew:'brew',winget:'winget',native:'native',app:'app',other:'binary',none:'not installed'}[m]||m);
+
+  const cards=tools.map(h=>{
+    const v=(V&&V.tools?V.tools.find(x=>x.id===h.id):null)||{};
+    const act=HACT[h.id]||{};
+    const uact=UPD[h.id]||{};
+    const opBusy=!!(act.busy||uact.busy);
+    let badgeTxt=h.installed?'Installed':'Not installed', badgeCls=h.installed?'t-ok':'t-no';
+    if(h.installed&&v.updateAvailable){badgeTxt='Update available';badgeCls='t-wide';}
+    const verTxt=v.installed?(v.updateAvailable&&v.latest?`v${v.installed} → v${v.latest}`:`v${v.installed}`):(h.installed?'installed':'—');
+    const pathTxt=h.cliPath?(h.resolvedPath&&h.resolvedPath!==h.cliPath?`${h.cliPath} → ${h.resolvedPath}`:h.cliPath):'Not found in PATH';
+    const cmdTxt=h.installed?(h.uninstallCmd||''):(h.installCmd||'');
+    const outObj=act.msg?act:(uact.msg?uact:null);
+    const outHtml=outObj?`<pre class="hout ${outObj.ok===false?'t-miss':''}">${esc(outObj.msg)}</pre>`:'';
+    const updBtn=(h.installed&&v.canUpdate)?`<button class="sm ${v.updateAvailable?'pri':''}" data-upd="${h.id}" ${opBusy?'disabled':''}>${uact.busy?'Updating…':(v.updateAvailable&&v.latest?`Update to ${v.latest}`:'Update')}</button>`:'';
+    const instBtn=!h.installed?`<button class="sm pri" data-inst="${h.id}" ${(!h.canInstall||opBusy)?'disabled':''}>${act.busy?'Installing…':'Install'}</button>`:'';
+    const uninstBtn=h.installed?`<button class="sm danger" data-uninst="${h.id}" ${(!h.canUninstall||opBusy)?'disabled':''}>${act.busy?'Removing…':'Uninstall'}</button>`:'';
+
+    return `<div class="hcard">
+      <div>
+        <div class="ucard-hd">
+          <div><b style="font-size:15px">${esc(h.name)}</b> ${h.running?'<span class="tag t-ok">running</span>':''}</div>
+          <div style="display:flex;gap:5px;flex-wrap:wrap;justify-content:flex-end">
+            <span class="tag t-no">${esc(mLabel(h.method))}</span>
+            <span class="tag ${badgeCls}">${esc(badgeTxt)}</span>
+          </div>
+        </div>
+        <div class="hmeta" style="margin-top:8px">
+          <div class="hmeta-row"><span class="hmeta-k">Version</span><span class="hmeta-v ver-line">${esc(verTxt)}</span></div>
+          <div class="hmeta-row"><span class="hmeta-k">Binary</span><span class="hmeta-v"><code>${esc(pathTxt)}</code></span></div>
+          <div class="hmeta-row"><span class="hmeta-k">Config</span><span class="hmeta-v"><code>${esc(h.configDir||'')}</code> <span class="tag ${h.configExists?'t-ok':'t-no'}">${h.configExists?'exists':'none'}</span></span></div>
+          ${cmdTxt?`<div class="hmeta-row"><span class="hmeta-k">${h.installed?'Uninstall':'Install'}</span><span class="hmeta-v"><code>${esc(cmdTxt)}</code></span></div>`:''}
+        </div>
+        ${h.note?`<div class="mut" style="font-size:11px;margin-top:6px">${esc(h.note)}</div>`:''}
+        ${outHtml}
+      </div>
+      <div class="ucard-ft">
+        <div class="ucard-act">${instBtn}${updBtn}${uninstBtn}</div>
+        <span class="mut" style="font-size:11px">${h.installed?'Config preserved on uninstall':''}</span>
+      </div>
+    </div>`;
+  }).join('');
+
+  el.innerHTML=`
+    <div class="sec">
+      <div class="stat-row">
+        <span class="stat-pill"><b>${instN}</b><span class="mut">Installed</span></span>
+        <span class="stat-pill"><b>${uninstN}</b><span class="mut">Not installed</span></span>
+        <span class="stat-pill"><b>${availN}</b><span class="mut">Updates</span></span>
+        <span class="stat-pill"><span class="mut">${esc(plat)} · pkg:</span> <b>${esc(pms)}</b></span>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap">
+        <button class="sm" id="refreshInstalls">Refresh status</button>
+        ${availN?`<button class="sm pri" id="updateAll">Update all (${availN})</button>`:''}
+      </div>
+    </div>
+    <div class="hinfo">Uninstalling removes the harness binary/package only. Your config files, trusted folder records, and chat/session history are preserved. Checked at ${esc(I.checkedAt||'')}</div>
+    <div class="hgrid">${cards}</div>`;
+}
+async function runInstall(toolId){
+  const h=I&&I.tools?I.tools.find(x=>x.id===toolId):null;
+  if(!h||!h.canInstall) return;
+  if(!confirm(`Install ${h.name}?\n\nCommand:\n${h.installCmd}\n\nThis installs the CLI globally using your system package manager.`)) return;
+  HACT[toolId]={busy:true,msg:''};
+  renderHarnesses();
+  try{
+    const res=await api('/api/install',{tool:toolId});
+    HACT[toolId]={busy:false,ok:!!res.ok,msg:res.output||(res.ok?'Installed.':'Install failed.')};
+    if(res.install&&I&&I.tools) I.tools=I.tools.map(x=>x.id===toolId?res.install:x);
+    if(res.version&&V&&V.tools){
+      V.tools=V.tools.map(x=>x.id===toolId?res.version:x);
+      V.updatesAvailable=V.tools.filter(x=>x.updateAvailable).length;
+    }
+  }catch(e){
+    HACT[toolId]={busy:false,ok:false,msg:e.message};
+  }
+  renderHarnesses();
+  load();loadInstalls();loadVersions();loadUsage();
+}
+async function runUninstall(toolId){
+  const h=I&&I.tools?I.tools.find(x=>x.id===toolId):null;
+  if(!h||!h.canUninstall) return;
+  const runWarn=h.running?`\n\nWarning: ${h.name} appears to be running — close active sessions first.`:'';
+  const detail=h.uninstallPaths&&h.uninstallPaths.length?('Files to remove:\n'+h.uninstallPaths.join('\n')):(h.uninstallCmd||'');
+  if(!confirm(`Uninstall ${h.name}?\n\n${detail}\n\nYour config files and session history in ${h.configDir} will be preserved.${runWarn}`)) return;
+  HACT[toolId]={busy:true,msg:''};
+  renderHarnesses();
+  try{
+    const res=await api('/api/uninstall',{tool:toolId});
+    HACT[toolId]={busy:false,ok:!!res.ok,msg:res.output||(res.ok?'Uninstalled.':'Uninstall failed.')};
+    if(res.install&&I&&I.tools) I.tools=I.tools.map(x=>x.id===toolId?res.install:x);
+    if(res.version&&V&&V.tools){
+      V.tools=V.tools.map(x=>x.id===toolId?res.version:x);
+      V.updatesAvailable=V.tools.filter(x=>x.updateAvailable).length;
+    }
+  }catch(e){
+    HACT[toolId]={busy:false,ok:false,msg:e.message};
+  }
+  renderHarnesses();
+  load();loadInstalls();loadVersions();loadUsage();
+}
 async function runUpdate(toolId, skipConfirm){
  const sTool=S&&S.tools?S.tools.find(x=>x.id===toolId):null;
  const vTool=V&&V.tools?V.tools.find(x=>x.id===toolId):null;
@@ -4367,6 +5090,7 @@ async function runUpdate(toolId, skipConfirm){
  }
  UPD[toolId]={busy:true,msg:''};
  renderAgents();
+ renderHarnesses();
  try{
    const res=await api('/api/update',{tool:toolId});
    const changed=res.before&&res.after&&res.before!==res.after?`Updated ${res.before} → ${res.after}`:(res.ok?'Done'+(res.after?' (v'+res.after+')':''):(res.output||'Update failed'));
@@ -4379,7 +5103,9 @@ async function runUpdate(toolId, skipConfirm){
    UPD[toolId]={busy:false,ok:false,msg:e.message};
  }
  renderAgents();
+ renderHarnesses();
  load();
+ loadInstalls();
 }
 document.addEventListener('click',async e=>{const t=e.target;
  if(t.dataset.tab){
@@ -4387,15 +5113,21 @@ document.addEventListener('click',async e=>{const t=e.target;
    document.querySelectorAll('.tab').forEach(b=>b.classList.toggle('on',b.dataset.tab===TAB));
    document.getElementById('view-overview').classList.toggle('hide',TAB!=='overview');
    document.getElementById('view-settings').classList.toggle('hide',TAB!=='settings');
+   document.getElementById('view-harnesses').classList.toggle('hide',TAB!=='harnesses');
    if(TAB==='settings') renderSettings();
+   if(TAB==='harnesses') renderHarnesses();
    return;
  }
+ if(t.id==='toggleUninst'){HIDE_UNINST=!HIDE_UNINST;t.classList.toggle('on',HIDE_UNINST);render();return}
+ if(t.id==='refreshInstalls'){return loadInstalls()}
+ if(t.dataset.inst){return runInstall(t.dataset.inst)}
+ if(t.dataset.uninst){return runUninstall(t.dataset.uninst)}
  if(t.dataset.stool){STOOL=t.dataset.stool;return renderSettings()}
  const stRow=t.closest('tr[data-strow]');
  if(stRow){const id=stRow.dataset.strow;STOOL=(STOOL===id?'all':id);return renderSettings()}
  if(t.id==='refreshUsage'){return loadUsage()}
  if(t.id==='refreshVersions'){return loadVersions()}
- if(t.id==='refreshAll'){load();loadUsage();loadVersions();return}
+ if(t.id==='refreshAll'){load();loadUsage();loadVersions();loadInstalls();return}
  if(t.dataset.pick){TOOL=(TOOL===t.dataset.pick?'all':t.dataset.pick);return render()}
  if(t.id==='updateAll'){
    const avail=(V&&V.tools?V.tools:[]).filter(x=>x.updateAvailable&&x.canUpdate);
@@ -4513,7 +5245,7 @@ document.addEventListener('change',async e=>{
     renderSettings();
   }
 });
-document.getElementById('q').oninput=render;load();loadUsage();loadVersions();setInterval(()=>{if(!document.hidden)load()},10000);addEventListener('focus',load);
+document.getElementById('q').oninput=render;load();loadUsage();loadVersions();loadInstalls();setInterval(()=>{if(!document.hidden)load()},10000);addEventListener('focus',load);
 </script></body></html>"""
 
 
@@ -4560,6 +5292,10 @@ def start_server(monitor: Monitor, port: int = 0):
                 if self.headers.get("X-Token") != token:
                     return self._send(403, '{"error":"bad token"}')
                 return self._send(200, json.dumps(monitor.versions()))
+            if u.path == "/api/installs":
+                if self.headers.get("X-Token") != token:
+                    return self._send(403, '{"error":"bad token"}')
+                return self._send(200, json.dumps(monitor.installs()))
             self._send(404, '{"error":"not found"}')
 
         def do_POST(self):
@@ -4592,6 +5328,12 @@ def start_server(monitor: Monitor, port: int = 0):
                     changed = monitor.add_rule(body["tool"], body["kind"], body["rule"])
                 elif p == "/api/update":
                     res = monitor.update_tool(body["tool"])
+                    return self._send(200, json.dumps(res))
+                elif p == "/api/install":
+                    res = monitor.install_tool(body["tool"])
+                    return self._send(200, json.dumps(res))
+                elif p == "/api/uninstall":
+                    res = monitor.uninstall_tool(body["tool"])
                     return self._send(200, json.dumps(res))
                 else:
                     return self._send(404, '{"error":"not found"}')
@@ -4686,21 +5428,46 @@ def print_privacy(state):
             print(f"  portal:    {t['portalUrl']}")
 
 
+def print_installs(state):
+    pms = ", ".join(k for k, v in (state.get("pkgManagers") or {}).items() if v) or "none"
+    print(f"Installs checked at {state['checkedAt']} (platform={state.get('platform')}, pkgManagers={pms})")
+    for t in state["tools"]:
+        st = f"installed ({t['method']})" if t["installed"] else "not installed"
+        print(f"\n{t['name']}: {st}")
+        if t.get("cliPath"):
+            res = t.get("resolvedPath")
+            extra = f" -> {res}" if res and res != t["cliPath"] else ""
+            print(f"  binary:    {t['cliPath']}{extra}")
+        if t.get("configDir"):
+            cfg_tag = "exists" if t.get("configExists") else "none"
+            print(f"  config:    {t['configDir']} ({cfg_tag})")
+        if t["installed"] and t.get("canUninstall") and t.get("uninstallCmd"):
+            print(f"  uninstall: {t['uninstallCmd']}")
+        elif not t["installed"] and t.get("canInstall") and t.get("installCmd"):
+            print(f"  install:   {t['installCmd']}")
+        if t.get("note"):
+            print(f"  ! {t['note']}")
+
+
 def main():
-    ap = argparse.ArgumentParser(description="Folder trust, usage, version & privacy monitor for Claude, Grok, Antigravity, GPT/Codex, OpenCode, VS Code, and Copilot CLI")
+    ap = argparse.ArgumentParser(description="Folder trust, usage, version, privacy & install monitor for Claude, Grok, Antigravity, GPT/Codex, OpenCode, VS Code, and Copilot CLI")
     ap.add_argument("--list", action="store_true", help="print summary and exit")
     ap.add_argument("--usage", action="store_true", help="print usage/quota summary and exit")
     ap.add_argument("--versions", action="store_true", help="check CLI versions & updates and exit")
     ap.add_argument("--privacy", action="store_true", help="check model-training & telemetry privacy settings and exit")
+    ap.add_argument("--installs", action="store_true", help="check harness install status & uninstall methods and exit")
     ap.add_argument("--prune", action="store_true", help="forget folders that no longer exist")
     ap.add_argument("--yes", action="store_true", help="with --prune: skip confirmation")
-    ap.add_argument("--tool", choices=sorted(TOOL_IDS), help="limit --list/--usage/--versions/--privacy/--prune to one tool")
+    ap.add_argument("--tool", choices=sorted(TOOL_IDS), help="limit --list/--usage/--versions/--privacy/--installs/--prune to one tool")
     ap.add_argument("--port", type=int, default=0, help="port for dashboard (default: random)")
     ap.add_argument("--no-browser", action="store_true")
     ap.add_argument("--home", type=Path, default=Path.home(), help=argparse.SUPPRESS)
     a = ap.parse_args()
     monitor = Monitor(a.home)
 
+    if a.installs:
+        print_installs(monitor.installs(a.tool))
+        return 0
     if a.privacy:
         print_privacy(monitor.privacy(a.tool))
         return 0
