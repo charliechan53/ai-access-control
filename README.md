@@ -9,6 +9,11 @@ Local folder trust, permission, usage-quota, model-training/telemetry privacy, c
 - **OpenCode** (`~/.config/opencode/opencode.json[c]`, `<folder>/opencode.json[c]`, `~/.local/share/opencode/opencode.db`)
 - **VS Code** (`~/.vscode-shared/sharedStorage/state.vscdb` or legacy `Code/User/globalStorage/state.vscdb`, `Code/User/settings.json`, `agent-host-config.json`)
 - **Copilot CLI** (`~/.copilot/config.json`, `~/.copilot/settings.json`, `~/.copilot/permissions-config.json`, `~/.copilot/session-state/`)
+- **Ollama** (`Ollama/db.sqlite` settings, `working_dir`, network exposure, survey & browser/agent flags, `~/.ollama/models`)
+- **oMLX** (`~/.omlx/settings.json`, bind host, CORS, MCP exposure, `claude_code.mode`, model dirs)
+- **Gemini CLI** (`~/.gemini/trustedFolders.json`, `~/.gemini/settings.json`)
+- **Cursor** (`Cursor/User/globalStorage/state.vscdb`, `Cursor/User/settings.json`, `~/.cursor/mcp.json`)
+- **LM Studio** (`~/.lmstudio/settings.json`, `~/.lmstudio/mcp.json`, LAN serving & MCP servers)
 
 Every edit backs up the previous file, session directory, or removed database records to `~/.ai-access-backups/` first. The local dashboard listens on `127.0.0.1` only and requires a per-run token.
 

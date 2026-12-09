@@ -53,7 +53,22 @@ ANTIGRAVITY_KINDS = ("allow", "ask", "deny")
 OPENCODE_KINDS = ("allow", "ask", "deny")
 VSCODE_KINDS = ("allow", "ask", "deny")
 COPILOT_KINDS = ("allowedUrls", "deniedUrls")
-TOOL_IDS = ("claude", "grok", "antigravity", "codex", "opencode", "vscode", "copilot")
+GEMINI_KINDS = ("allow", "deny")
+LMSTUDIO_KINDS = ("mcpServers",)
+TOOL_IDS = (
+    "claude",
+    "grok",
+    "antigravity",
+    "codex",
+    "opencode",
+    "vscode",
+    "copilot",
+    "ollama",
+    "omlx",
+    "gemini",
+    "cursor",
+    "lmstudio",
+)
 APPS = {
     "claude": "Claude",
     "grok": "Grok Bot",
@@ -61,21 +76,43 @@ APPS = {
     "codex": "ChatGPT",
     "opencode": "OpenCode",
     "vscode": "Visual Studio Code",
+    "ollama": "Ollama",
+    "omlx": "oMLX",
+    "cursor": "Cursor",
+    "lmstudio": "LM Studio",
 }
 
 
 def _win_app_exe(tool_id: str) -> str | None:
-    if sys.platform != "win32" or tool_id != "vscode":
+    if sys.platform != "win32":
+        return None
+    rel_map = {
+        "vscode": [
+            ("Programs", "Microsoft VS Code", "Code.exe"),
+            ("Microsoft VS Code", "Code.exe"),
+        ],
+        "ollama": [
+            ("Programs", "Ollama", "ollama app.exe"),
+            ("Programs", "Ollama", "ollama.exe"),
+        ],
+        "cursor": [
+            ("Programs", "cursor", "Cursor.exe"),
+            ("Cursor", "Cursor.exe"),
+        ],
+        "lmstudio": [
+            ("Programs", "LM Studio", "LM Studio.exe"),
+        ],
+    }
+    rels = rel_map.get(tool_id)
+    if not rels:
         return None
     for base in (os.environ.get("LOCALAPPDATA"), os.environ.get("ProgramFiles"), os.environ.get("ProgramFiles(x86)")):
         if not base:
             continue
-        exe = Path(base) / "Programs" / "Microsoft VS Code" / "Code.exe"
-        if exe.is_file():
-            return str(exe)
-        exe2 = Path(base) / "Microsoft VS Code" / "Code.exe"
-        if exe2.is_file():
-            return str(exe2)
+        for rel in rels:
+            exe = Path(base).joinpath(*rel)
+            if exe.is_file():
+                return str(exe)
     return None
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 HEADER_RE = re.compile(
@@ -492,11 +529,14 @@ def _find_cli(name: str, home: Path):
         dirs = [
             home / ".local" / "bin",
             home / ".opencode" / "bin",
+            home / ".lmstudio" / "bin",
+            home / ".cache" / "lm-studio" / "bin",
         ]
         if os.environ.get("APPDATA"):
             dirs.append(Path(os.environ["APPDATA"]) / "npm")
         if os.environ.get("LOCALAPPDATA"):
             dirs.append(Path(os.environ["LOCALAPPDATA"]) / "Programs" / "Microsoft VS Code" / "bin")
+            dirs.append(Path(os.environ["LOCALAPPDATA"]) / "Programs" / "Ollama")
             dirs.append(Path(os.environ["LOCALAPPDATA"]) / "Microsoft" / "WinGet" / "Links")
         for d in dirs:
             for ext in (".exe", ".cmd", ".bat"):
@@ -507,6 +547,9 @@ def _find_cli(name: str, home: Path):
     for cand in (
         home / ".local" / "bin" / name,
         home / ".opencode" / "bin" / name,
+        home / ".omlx" / "bin" / name,
+        home / ".lmstudio" / "bin" / name,
+        home / ".cache" / "lm-studio" / "bin" / name,
         Path("/opt/homebrew/bin") / name,
         Path("/usr/local/bin") / name,
     ):
@@ -631,6 +674,34 @@ def _fetch_npm_latest(pkg: str, timeout: float = 5.0):
         return None, str(e)
 
 
+def _fetch_github_latest(repo: str, timeout: float = 4.0):
+    url = f"https://api.github.com/repos/{repo}/releases/latest"
+    req = urllib.request.Request(url, headers={"User-Agent": "ai-access-monitor"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        raw = data.get("tag_name") if isinstance(data, dict) else None
+        ver, _ = _parse_semver(raw)
+        if ver:
+            return ver, None
+        return None, "missing tag_name"
+    except (urllib.error.URLError, json.JSONDecodeError, OSError, TimeoutError) as e:
+        return None, str(e)
+
+
+def _mac_app_version(app_name: str, home: Path):
+    for base in (Path("/Applications"), home / "Applications"):
+        plist = base / f"{app_name}.app" / "Contents" / "Info.plist"
+        if plist.is_file():
+            try:
+                info = plistlib.loads(plist.read_bytes())
+                ver, _ = _parse_semver(info.get("CFBundleShortVersionString"))
+                return ver, None
+            except (OSError, Exception) as e:
+                return None, str(e)
+    return None, None
+
+
 def _fetch_vscode_latest(timeout: float = 4.0):
     mach = platform.machine().lower()
     if sys.platform == "win32":
@@ -651,6 +722,34 @@ def _fetch_vscode_latest(timeout: float = 4.0):
         return None, "missing version field"
     except (urllib.error.URLError, json.JSONDecodeError, OSError, TimeoutError) as e:
         return None, str(e)
+
+
+def _fetch_github_latest(repo: str, timeout: float = 4.0):
+    url = f"https://api.github.com/repos/{repo}/releases/latest"
+    req = urllib.request.Request(url, headers={"User-Agent": "ai-access-monitor"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        raw = data.get("tag_name") if isinstance(data, dict) else None
+        ver, _ = _parse_semver(raw)
+        if ver:
+            return ver, None
+        return None, "missing tag_name"
+    except (urllib.error.URLError, json.JSONDecodeError, OSError, TimeoutError) as e:
+        return None, str(e)
+
+
+def _mac_app_version(app_name: str, home: Path):
+    for base in (Path("/Applications"), home / "Applications"):
+        plist = base / f"{app_name}.app" / "Contents" / "Info.plist"
+        if plist.is_file():
+            try:
+                info = plistlib.loads(plist.read_bytes())
+                ver, _ = _parse_semver(info.get("CFBundleShortVersionString"))
+                return ver, None
+            except (OSError, Exception) as e:
+                return None, str(e)
+    return None, None
 
 
 def _run_cli_version(cli: str, timeout: float = 5.0):
@@ -1139,6 +1238,40 @@ def _unified_target_for(tool_id: str, policy: dict) -> dict:
             "defaultMode": "interactive",
             "defaultPermissionMode": {"strict": "manual", "balanced": "assisted", "permissive": "allow-all"}[a],
         }
+    if tool_id == "ollama":
+        return {
+            "expose": False,
+            "agent": (a == "permissive"),
+            "browser": (sb != "on"),
+            "airplane_mode": (p == "max"),
+            "websearch_enabled": (p != "max"),
+            "survey": (p != "max"),
+        }
+    if tool_id == "omlx":
+        out = {
+            "mcp.expose_tools": (a != "strict"),
+            "claude_code.mode": "local" if p == "max" else "cloud",
+        }
+        if sb == "on":
+            out["server.host"] = "127.0.0.1"
+        return out
+    if tool_id == "gemini":
+        return {
+            "general.defaultApprovalMode": "default" if a == "strict" else "auto_edit",
+            "security.folderTrust.enabled": (sb == "on"),
+            "tools.sandbox": (sb == "on"),
+            "usageStatisticsEnabled": (p != "max"),
+        }
+    if tool_id == "cursor":
+        return {
+            "security.workspace.trust.enabled": (sb == "on"),
+            "telemetry.telemetryLevel": "off" if p == "max" else "all",
+        }
+    if tool_id == "lmstudio":
+        return {
+            "developer.serveOnLocalNetwork": False,
+            "developer.enableCORS": False,
+        } if sb == "on" else {}
     return {}
 
 
@@ -1288,6 +1421,178 @@ def _archive_config_paths(tool, backups: Backups) -> dict:
         "output": "\n".join(lines),
         "install": tool.install_info(),
     }
+
+
+def _desktop_install_plan(
+    tool,
+    mac_app: str | None,
+    cli_name: str | None,
+    config_dir: Path,
+    running: bool,
+    brew_cask: str | None = None,
+    brew_formula: str | None = None,
+    winget_id: str | None = None,
+    download_url: str | None = None,
+    mac_only_note: str | None = None,
+):
+    pm = _detect_pkg_managers(tool.home)
+    app_path = None
+    if mac_app and sys.platform == "darwin":
+        for cand in (Path("/Applications") / f"{mac_app}.app", tool.home / "Applications" / f"{mac_app}.app"):
+            if cand.exists():
+                app_path = str(cand)
+                break
+    elif sys.platform == "win32":
+        app_path = _win_app_exe(tool.id)
+    cli = _find_cli(cli_name, tool.home) if cli_name else None
+    installed = bool(app_path or cli)
+    primary_path = app_path or cli
+    resolved = primary_path
+    if primary_path:
+        try:
+            resolved = str(Path(primary_path).resolve())
+        except OSError:
+            resolved = primary_path
+
+    method = "none"
+    can_install = False
+    install_cmd = None
+    install_argv = None
+    can_uninst = False
+    uninst_cmd = None
+    uninst_argv = None
+    note = None
+
+    if not installed:
+        if mac_only_note and sys.platform != "darwin":
+            note = mac_only_note
+        elif sys.platform == "win32" and pm.get("winget") and winget_id:
+            can_install = True
+            install_cmd = f"winget install --id {winget_id} -e --accept-package-agreements --accept-source-agreements"
+            install_argv = [pm["winget"], "install", "--id", winget_id, "-e", "--accept-package-agreements", "--accept-source-agreements"]
+        elif sys.platform == "darwin" and pm.get("brew") and brew_cask:
+            can_install = True
+            install_cmd = f"brew install --cask {brew_cask}"
+            install_argv = [pm["brew"], "install", "--cask", brew_cask]
+        elif sys.platform == "darwin" and pm.get("brew") and brew_formula:
+            can_install = True
+            install_cmd = f"brew install {brew_formula}"
+            install_argv = [pm["brew"], "install", brew_formula]
+        elif download_url:
+            note = f"Download from {download_url}"
+    else:
+        if sys.platform == "darwin":
+            cask_exists = bool(
+                brew_cask
+                and (
+                    (Path("/opt/homebrew/Caskroom") / brew_cask).exists()
+                    or (Path("/usr/local/Caskroom") / brew_cask).exists()
+                )
+            )
+            lr = (resolved or "").lower()
+            if pm.get("brew") and cask_exists:
+                method = "brew-cask"
+                can_uninst = True
+                uninst_cmd = f"brew uninstall --cask {brew_cask}"
+                uninst_argv = [pm["brew"], "uninstall", "--cask", brew_cask]
+            elif pm.get("brew") and brew_formula and "/cellar/" in lr:
+                method = "brew"
+                can_uninst = True
+                uninst_cmd = f"brew uninstall {brew_formula}"
+                uninst_argv = [pm["brew"], "uninstall", brew_formula]
+            else:
+                method = "app"
+                if mac_app and app_path:
+                    note = f"Drag {mac_app}.app from /Applications to Trash to uninstall."
+                else:
+                    note = f"Remove {tool.name} manually or via its package manager."
+        elif sys.platform == "win32":
+            method = "app"
+            if pm.get("winget") and winget_id:
+                can_uninst = True
+                uninst_cmd = f"winget uninstall --id {winget_id} -e --silent"
+                uninst_argv = [pm["winget"], "uninstall", "--id", winget_id, "-e", "--silent"]
+            else:
+                note = f"Uninstall via Windows Settings -> Apps -> {tool.name}."
+        else:
+            method = "app"
+            note = f"Remove {tool.name} via your OS package manager."
+
+    cfg_fn = getattr(tool, "config_paths", None)
+    cfg_cands = cfg_fn() if callable(cfg_fn) else [config_dir]
+    existing_cfg = [str(p) for p in cfg_cands if p.exists() or p.is_symlink()]
+    pack = _install_pack(
+        tool,
+        installed=installed,
+        method=method,
+        cli_path=primary_path,
+        resolved_path=resolved,
+        can_install=can_install,
+        install_cmd=install_cmd,
+        can_uninstall=can_uninst,
+        uninstall_cmd=uninst_cmd,
+        uninstall_paths=[],
+        note=note,
+        config_dir=str(config_dir),
+        config_exists=bool(existing_cfg),
+        running=running,
+        config_paths=existing_cfg,
+        can_clean_config=(not installed) and bool(existing_cfg),
+    )
+    return pack, install_argv, uninst_argv
+
+
+def _mcp_json_entry(path: Path, known_files: set[str]):
+    if not path.is_file():
+        return None
+    data, err = load_json(path)
+    editable = err is None and isinstance(data, dict)
+    if not editable:
+        data, err = load_jsonc(path)
+    rules = {}
+    servers = data.get("mcpServers") if isinstance(data, dict) else None
+    if isinstance(servers, dict) and servers:
+        names = sorted(str(k) for k in servers.keys())
+        rules["mcpServers"] = names
+        cmds = []
+        for k in names:
+            v = servers.get(k)
+            if isinstance(v, dict):
+                cmd = v.get("command") or v.get("url")
+                if cmd:
+                    args = v.get("args") if isinstance(v.get("args"), list) else []
+                    tail = " ".join(str(a) for a in args[:3])
+                    cmds.append(f"{k}: {cmd}" + (f" {tail}" if tail else ""))
+        if cmds:
+            rules["mcp targets"] = cmds
+        if editable:
+            known_files.add(str(path))
+    if not rules and err is None:
+        return None
+    return file_entry(path, "mcp", rules, err, {"mcpServers"} if editable and "mcpServers" in rules else set())
+
+
+def _remove_mcp_server(path: Path, rule: str, backups: Backups) -> int:
+    data, err = load_json(path)
+    if err or not isinstance(data, dict):
+        raise ValueError(f"cannot parse {path}: {err}")
+    servers = data.get("mcpServers")
+    if not isinstance(servers, dict) or rule not in servers:
+        raise KeyError(rule)
+    servers.pop(rule, None)
+    backups.write_json(path, data)
+    return 1
+
+
+def _uri_key_from_item(item: dict):
+    uri = item.get("uri") if isinstance(item.get("uri"), dict) else {}
+    scheme = uri.get("scheme")
+    if scheme == "file":
+        return (uri.get("fsPath") or uri.get("path") or ""), False
+    if scheme:
+        path = uri.get("external") or f"{scheme}://{uri.get('authority', '')}{uri.get('path', '')}"
+        return path, True
+    return "", True
 
 
 # ---------- tools ----------
@@ -4722,6 +5027,1562 @@ class CopilotTool:
         return _exec_cli_uninstall(self, pack, uninst_argv, native_paths, native_roots)
 
 
+_OLLAMA_BOOL_COLS = {
+    "expose": ("Expose to network (0.0.0.0)", [True]),
+    "agent": ("Agent mode", [True]),
+    "tools": ("Tool calling", []),
+    "browser": ("Browser access", [True]),
+    "airplane_mode": ("Airplane mode (local-only)", [False]),
+    "websearch_enabled": ("Web search enabled", [True]),
+    "survey": ("Usage survey / feedback", [True]),
+    "auto_update_enabled": ("Auto-update", []),
+}
+_OLLAMA_SAFE_SQL_COLS = {k: k for k in _OLLAMA_BOOL_COLS}
+
+
+class OllamaTool:
+    id = "ollama"
+    name = "Ollama"
+
+    def __init__(self, home: Path, backups: Backups):
+        self.home = home
+        self.backups = backups
+        self.root = home / ".ollama"
+        if sys.platform == "win32":
+            local_app = os.environ.get("LOCALAPPDATA") if home == Path.home() else None
+            self.db_file = (Path(local_app) / "Ollama" / "db.sqlite") if local_app else (home / "AppData" / "Local" / "Ollama" / "db.sqlite")
+        elif sys.platform == "darwin":
+            self.db_file = home / "Library" / "Application Support" / "Ollama" / "db.sqlite"
+        else:
+            self.db_file = self.root / "db.sqlite"
+        self.known_files: set[str] = set()
+        self.known_paths: set[str] = set()
+
+    def _read_settings_row(self):
+        if not self.db_file.is_file():
+            return None, None
+        conn = None
+        try:
+            conn = _sqlite_ro(self.db_file, timeout=2.0)
+            cur = conn.execute("SELECT * FROM settings WHERE id = 1")
+            row = cur.fetchone()
+            if row is None or cur.description is None:
+                return None, None
+            cols = [d[0] for d in cur.description]
+            return dict(zip(cols, row)), None
+        except sqlite3.Error as e:
+            return None, str(e)
+        finally:
+            if conn is not None:
+                conn.close()
+
+    def _backup_settings_row(self, row: dict):
+        stamp = time.strftime("%Y%m%d-%H%M%S") + f"-{time.time_ns() % 10**6:06d}"
+        self.backups.write_json(
+            self.backups.root / f"ollama_settings.{stamp}.json",
+            {"db": str(self.db_file), "settings": row},
+        )
+
+    def scan(self):
+        self.known_files = set()
+        self.known_paths = set()
+        row, err = self._read_settings_row()
+        projects = []
+        seen = set()
+        wd = row.get("working_dir") if isinstance(row, dict) else None
+        if isinstance(wd, str) and wd.strip():
+            seen.add(wd)
+            self.known_paths.add(wd)
+            p = Path(wd)
+            projects.append({
+                "path": wd,
+                "exists": p.is_dir(),
+                "trusted": True,
+                "trustLabel": "working dir",
+                "wide": is_wide(wd, self.home),
+                "source": "record",
+                "forgettable": True,
+                "legacy": [],
+                "files": [],
+            })
+        md = row.get("models") if isinstance(row, dict) and isinstance(row.get("models"), str) and row.get("models").strip() else None
+        if not md and (self.root / "models").is_dir():
+            md = str(self.root / "models")
+        if md and md not in seen:
+            seen.add(md)
+            self.known_paths.add(md)
+            projects.append({
+                "path": md,
+                "exists": Path(md).is_dir(),
+                "trusted": True,
+                "trustLabel": "models dir",
+                "wide": is_wide(md, self.home),
+                "source": "models",
+                "forgettable": False,
+                "legacy": [],
+                "files": [],
+            })
+
+        globals_ = []
+        if isinstance(row, dict):
+            summary = []
+            for k in ("expose", "agent", "tools", "browser", "airplane_mode", "websearch_enabled", "turbo_enabled", "survey", "auto_update_enabled"):
+                if k in row:
+                    summary.append(f"{k} = {bool(row[k])}")
+            for k in ("context_length", "selected_model"):
+                if row.get(k):
+                    summary.append(f"{k} = {row[k]}")
+            if summary:
+                globals_.append(file_entry(self.db_file, "settings db", {"settings": summary}, err, set()))
+
+        running = proc_running(("ollama", "Ollama", "ollama app"))
+        warnings = []
+        if err:
+            warnings.append(f"Cannot read {self.db_file.name}: {err}")
+        if isinstance(row, dict):
+            if row.get("expose"):
+                warnings.append("Ollama expose is enabled — local server listens beyond 127.0.0.1.")
+            if row.get("agent") or row.get("browser"):
+                warnings.append("Ollama app agent or browser tool access is enabled in db.sqlite.")
+        if isinstance(wd, str) and wd.strip() and is_wide(wd, self.home):
+            warnings.append(f"Ollama working_dir is set to a wide folder ({wd}).")
+        if running:
+            warnings.append("Ollama is running. Close Ollama if DB edits appear reverted.")
+
+        mode = "local"
+        if isinstance(row, dict):
+            if row.get("airplane_mode"):
+                mode = "local-only"
+            elif row.get("expose"):
+                mode = "exposed"
+            elif row.get("agent"):
+                mode = "agent"
+        return ClaudeTool._pack(self, projects, globals_, warnings, str(self.db_file), running, mode if row is not None else None)
+
+    def untrust(self, path):
+        if path not in self.known_paths:
+            raise PermissionError("path not in last scan")
+        return self.forget([path])
+
+    def forget(self, paths):
+        targets = {p for p in paths if p in self.known_paths}
+        if not targets or not self.db_file.is_file():
+            return 0
+        row, err = self._read_settings_row()
+        if err or not isinstance(row, dict):
+            raise ValueError(f"cannot read {self.db_file}: {err}")
+        wd = row.get("working_dir")
+        if not isinstance(wd, str) or wd not in targets:
+            return 0
+        self._backup_settings_row(row)
+        conn = sqlite3.connect(str(self.db_file), timeout=5.0)
+        try:
+            conn.execute("UPDATE settings SET working_dir = '' WHERE id = 1")
+            conn.commit()
+            return 1
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def missing(self):
+        row, _ = self._read_settings_row()
+        wd = row.get("working_dir") if isinstance(row, dict) else None
+        if isinstance(wd, str) and wd.strip() and not Path(wd).is_dir():
+            return [wd]
+        return []
+
+    def remove_rule(self, file, kind, rule):
+        raise ValueError("Ollama settings db has no rule list; use Settings & Permissions toggles")
+
+    def usage(self):
+        row, _ = self._read_settings_row()
+        md_raw = row.get("models") if isinstance(row, dict) and isinstance(row.get("models"), str) and row.get("models").strip() else None
+        models_dir = Path(md_raw) if md_raw else (self.root / "models")
+        manifests_dir = models_dir / "manifests"
+        model_count = 0
+        if manifests_dir.is_dir():
+            try:
+                model_count = sum(1 for p in manifests_dir.rglob("*") if p.is_file() and not p.name.startswith("."))
+            except OSError:
+                model_count = 0
+        stats = []
+        if model_count or models_dir.is_dir():
+            stats.append({"label": "Models", "value": str(model_count)})
+        if isinstance(row, dict) and row.get("selected_model"):
+            stats.append({"label": "Selected", "value": str(row["selected_model"])})
+        if self.db_file.is_file():
+            conn = None
+            try:
+                conn = _sqlite_ro(self.db_file, timeout=2.0)
+                crow = conn.execute("SELECT COUNT(*) FROM chats").fetchone()
+                if crow:
+                    stats.append({"label": "Chats", "value": str(crow[0])})
+                urow = conn.execute("SELECT plan FROM users LIMIT 1").fetchone()
+                plan = urow[0] if (urow and isinstance(urow[0], str) and urow[0]) else None
+            except sqlite3.Error:
+                plan = None
+            finally:
+                if conn is not None:
+                    conn.close()
+        else:
+            plan = None
+        if not stats:
+            return _usage_pack(self, "unavailable", "Ollama local DB", note="No Ollama data found.")
+        return _usage_pack(self, "local", "Ollama local DB", plan=plan, note="Local Ollama usage & models.", stats=stats)
+
+    def version_info(self):
+        cli = _find_cli("ollama", self.home)
+        installed = None
+        ierr = None
+        if cli:
+            installed, ierr = _run_cli_version(cli)
+        if not installed and sys.platform == "darwin":
+            installed, merr = _mac_app_version("Ollama", self.home)
+            ierr = ierr or merr
+        if not installed:
+            return _version_pack(self, None, None, False, "ollama", can_update=False, note=ierr or "Ollama not found.")
+        latest, lerr = _fetch_github_latest("ollama/ollama")
+        avail = _version_lt(installed, latest)
+        note = f"Check failed: {lerr}" if lerr else ("Update via Ollama app or package manager." if avail else None)
+        return _version_pack(self, installed, latest, avail, "GitHub (ollama/ollama)", can_update=False, note=note)
+
+    def update(self):
+        raise RuntimeError("Ollama updates are managed inside Ollama.app or your package manager.")
+
+    def privacy(self):
+        row, err = self._read_settings_row()
+        if not isinstance(row, dict):
+            return _privacy_pack(self, "local", "No DB found", "Ollama DB not found locally.", details=[err] if err else [])
+        survey_on = bool(row.get("survey"))
+        air = bool(row.get("airplane_mode"))
+        turbo = bool(row.get("turbo_enabled"))
+        websearch = bool(row.get("websearch_enabled"))
+        sel = str(row.get("selected_model") or "")
+        is_cloud = (":cloud" in sel.lower()) or turbo
+        details = [
+            f"airplane_mode={air}",
+            f"survey={survey_on}",
+            f"websearch_enabled={websearch}",
+            f"turbo_enabled={turbo}",
+        ]
+        if sel:
+            details.append(f"selected_model={sel}")
+        if survey_on:
+            return _privacy_pack(
+                self,
+                "telemetry",
+                "Survey on",
+                "Local models do not train on data; cloud models depend on Ollama account settings.",
+                "Usage survey flag is enabled in db.sqlite (survey=1).",
+                "https://ollama.com/settings",
+                "Ollama Settings",
+                details,
+                can_disable_telemetry=True,
+                disable_hint="Sets survey = 0 in Ollama db.sqlite (backed up first).",
+            )
+        if air and not is_cloud:
+            return _privacy_pack(
+                self,
+                "private",
+                "Local only",
+                "Airplane mode is on — requests stay strictly on local models.",
+                "Survey off, websearch=" + ("on" if websearch else "off"),
+                None,
+                None,
+                details,
+            )
+        if is_cloud:
+            return _privacy_pack(
+                self,
+                "account",
+                "Cloud model active",
+                "Cloud-routed Ollama model selected — check Ollama account data controls.",
+                "Survey off",
+                "https://ollama.com/settings",
+                "Ollama Settings",
+                details,
+            )
+        return _privacy_pack(
+            self,
+            "private",
+            "Local models",
+            "Runs locally on-device; websearch/cloud features are controlled per setting.",
+            "Survey off",
+            "https://ollama.com/settings",
+            "Ollama Settings",
+            details,
+        )
+
+    def disable_telemetry(self):
+        row, err = self._read_settings_row()
+        if err or not isinstance(row, dict):
+            raise ValueError(f"cannot read {self.db_file}: {err}")
+        if not row.get("survey"):
+            return 0
+        self._backup_settings_row(row)
+        conn = sqlite3.connect(str(self.db_file), timeout=5.0)
+        try:
+            conn.execute("UPDATE settings SET survey = 0 WHERE id = 1")
+            conn.commit()
+            return 1
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def settings_info(self):
+        row, err = self._read_settings_row()
+        editable = (err is None) and isinstance(row, dict)
+        controls = []
+        mode_sum = "default"
+        sb_sum = "local"
+        if isinstance(row, dict):
+            mode_sum = "local-only" if row.get("airplane_mode") else ("exposed" if row.get("expose") else ("agent" if row.get("agent") else "local"))
+            sb_sum = "exposed (0.0.0.0)" if row.get("expose") else ("browser on" if row.get("browser") else "localhost only")
+            for key, (label, warn) in _OLLAMA_BOOL_COLS.items():
+                if key in row:
+                    controls.append({
+                        "key": key,
+                        "label": label,
+                        "type": "bool",
+                        "value": bool(row[key]),
+                        "warn": list(warn),
+                    })
+        return _settings_pack(mode_sum, sb_sum, editable=editable, controls=controls)
+
+    def set_setting(self, key: str, value):
+        safe_col = _OLLAMA_SAFE_SQL_COLS.get(key)
+        if not safe_col:
+            raise ValueError(f"unknown Ollama setting: {key}")
+        if not isinstance(value, bool):
+            raise ValueError(f"{key} must be boolean")
+        row, err = self._read_settings_row()
+        if err or not isinstance(row, dict):
+            raise ValueError(f"cannot read {self.db_file}: {err}")
+        if key not in row:
+            raise KeyError(f"column {key} missing in Ollama settings table")
+        self._backup_settings_row(row)
+        conn = sqlite3.connect(str(self.db_file), timeout=5.0)
+        try:
+            conn.execute(f"UPDATE settings SET {safe_col} = ? WHERE id = 1", (1 if value else 0,))
+            conn.commit()
+            return 1
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def config_paths(self) -> list[Path]:
+        paths = [self.root]
+        dbp = self.db_file.parent
+        if dbp.name.lower() == "ollama" and dbp != self.root:
+            paths.append(dbp)
+        return paths
+
+    def _install_plan(self):
+        return _desktop_install_plan(
+            self,
+            mac_app="Ollama",
+            cli_name="ollama",
+            config_dir=self.db_file.parent if self.db_file.parent.exists() else self.root,
+            running=proc_running(("ollama", "Ollama", "ollama app")),
+            brew_cask="ollama",
+            brew_formula="ollama",
+            winget_id="Ollama.Ollama",
+            download_url="https://ollama.com/download",
+        )
+
+    def install_info(self):
+        return self._install_plan()[0]
+
+    def install(self):
+        pack, install_argv, _ = self._install_plan()
+        return _exec_cli_install(self, pack, install_argv)
+
+    def uninstall(self):
+        pack, _, uninst_argv = self._install_plan()
+        return _exec_cli_uninstall(self, pack, uninst_argv, [], ())
+
+
+class OMLXTool:
+    id = "omlx"
+    name = "oMLX"
+
+    def __init__(self, home: Path, backups: Backups):
+        self.home = home
+        self.backups = backups
+        self.root = home / ".omlx"
+        self.settings_file = self.root / "settings.json"
+        self.stats_file = self.root / "stats.json"
+        self.known_files: set[str] = set()
+        self.known_paths: set[str] = set()
+
+    def _model_dirs(self, cfg: dict | None) -> list[str]:
+        dirs: list[str] = []
+        if isinstance(cfg, dict) and isinstance(cfg.get("model"), dict):
+            m = cfg["model"]
+            if isinstance(m.get("model_dirs"), list):
+                for d in m["model_dirs"]:
+                    if isinstance(d, str) and d and d not in dirs:
+                        dirs.append(d)
+            if isinstance(m.get("model_dir"), str) and m["model_dir"] and m["model_dir"] not in dirs:
+                dirs.append(m["model_dir"])
+        if not dirs and (self.root / "models").is_dir():
+            dirs.append(str(self.root / "models"))
+        return dirs
+
+    def scan(self):
+        self.known_files = set()
+        self.known_paths = set()
+        cfg, err = load_json(self.settings_file)
+        dirs = self._model_dirs(cfg)
+        projects = []
+        for d in dirs:
+            self.known_paths.add(d)
+            projects.append({
+                "path": d,
+                "exists": Path(d).is_dir(),
+                "trusted": True,
+                "trustLabel": "model dir",
+                "wide": is_wide(d, self.home),
+                "source": "models",
+                "forgettable": False,
+                "legacy": [],
+                "files": [],
+            })
+
+        globals_ = []
+        srv = cfg.get("server") if isinstance(cfg, dict) and isinstance(cfg.get("server"), dict) else {}
+        mcp = cfg.get("mcp") if isinstance(cfg, dict) and isinstance(cfg.get("mcp"), dict) else {}
+        cc = cfg.get("claude_code") if isinstance(cfg, dict) and isinstance(cfg.get("claude_code"), dict) else {}
+        usage_cfg = cfg.get("usage") if isinstance(cfg, dict) and isinstance(cfg.get("usage"), dict) else {}
+        host = srv.get("host") if isinstance(srv.get("host"), str) else "127.0.0.1"
+        port = srv.get("port")
+        cors = srv.get("cors_origins") if isinstance(srv.get("cors_origins"), list) else []
+        expose_tools = bool(mcp.get("expose_tools", False))
+        cc_mode = cc.get("mode") if isinstance(cc.get("mode"), str) else None
+        if self.settings_file.is_file() or err is not None:
+            summary = [
+                f"server.host = {host}" + (f":{port}" if port else ""),
+                f"cors_origins = {json.dumps(cors, ensure_ascii=False)}",
+                f"mcp.expose_tools = {expose_tools}",
+            ]
+            if cc_mode:
+                summary.append(f"claude_code.mode = {cc_mode}")
+            if "usage_history" in usage_cfg:
+                summary.append(f"usage.usage_history = {bool(usage_cfg.get('usage_history'))}")
+            globals_.append(file_entry(self.settings_file, "user settings", {"settings": summary}, err, set()))
+
+        running = proc_running(("oMLX", "omlx"))
+        warnings = []
+        if err:
+            warnings.append(f"Cannot parse {self.settings_file.name}: {err}")
+        if host not in ("127.0.0.1", "localhost", "::1"):
+            warnings.append(f"oMLX server.host is {host} (exposed beyond localhost).")
+        if "*" in cors:
+            warnings.append('oMLX server.cors_origins includes "*" (allows any browser origin).')
+        if running:
+            warnings.append("oMLX is running. Restart or reload settings if changes are needed.")
+        mode = f"{host}:{port}" if port else (host if isinstance(cfg, dict) else None)
+        return ClaudeTool._pack(self, projects, globals_, warnings, str(self.settings_file), running, mode)
+
+    def untrust(self, path):
+        raise ValueError("oMLX model directories are managed in Settings")
+
+    def forget(self, paths):
+        raise ValueError("oMLX model directories are managed in Settings")
+
+    def missing(self):
+        return []
+
+    def remove_rule(self, file, kind, rule):
+        raise ValueError("oMLX settings have no separate rule list; use Settings & Permissions controls")
+
+    def usage(self):
+        if not self.root.is_dir():
+            return _usage_pack(self, "unavailable", "~/.omlx", note="No ~/.omlx directory found.")
+        cfg, _ = load_json(self.settings_file)
+        dirs = self._model_dirs(cfg)
+        n_models = 0
+        for d in dirs:
+            dp = Path(d)
+            if dp.is_dir():
+                try:
+                    n_models += sum(1 for c in dp.iterdir() if c.is_dir() and not c.name.startswith("."))
+                except OSError:
+                    pass
+        srv = cfg.get("server") if isinstance(cfg, dict) and isinstance(cfg.get("server"), dict) else {}
+        cc = cfg.get("claude_code") if isinstance(cfg, dict) and isinstance(cfg.get("claude_code"), dict) else {}
+        stats = [{"label": "Local models", "value": str(n_models)}]
+        if srv.get("host") and srv.get("port"):
+            stats.append({"label": "Server", "value": f"{srv['host']}:{srv['port']}"})
+        if isinstance(cc.get("mode"), str) and cc["mode"]:
+            stats.append({"label": "Claude mode", "value": cc["mode"]})
+        return _usage_pack(self, "local", "oMLX local server", note="On-device Apple Silicon MLX inference.", stats=stats)
+
+    def version_info(self):
+        installed, err = _mac_app_version("oMLX", self.home) if sys.platform == "darwin" else (None, None)
+        if not installed:
+            cli = _find_cli("omlx", self.home)
+            if cli:
+                installed, err = _run_cli_version(cli)
+        if not installed:
+            return _version_pack(self, None, None, False, "oMLX", can_update=False, note=err or "oMLX not found.")
+        return _version_pack(self, installed, None, False, "oMLX.app", can_update=False, note="Updates managed inside oMLX.app.")
+
+    def update(self):
+        raise RuntimeError("oMLX manages its own updates inside oMLX.app.")
+
+    def privacy(self):
+        cfg, _ = load_json(self.settings_file)
+        cc = cfg.get("claude_code") if isinstance(cfg, dict) and isinstance(cfg.get("claude_code"), dict) else {}
+        srv = cfg.get("server") if isinstance(cfg, dict) and isinstance(cfg.get("server"), dict) else {}
+        uh = cfg.get("usage") if isinstance(cfg, dict) and isinstance(cfg.get("usage"), dict) else {}
+        cc_mode = cc.get("mode") if isinstance(cc.get("mode"), str) else "local"
+        host = srv.get("host") if isinstance(srv.get("host"), str) else "127.0.0.1"
+        details = [f"server.host={host}", f"claude_code.mode={cc_mode}", f"usage_history={bool(uh.get('usage_history', True))}"]
+        if cc_mode == "cloud":
+            return _privacy_pack(
+                self,
+                "account",
+                "Cloud routing",
+                "claude_code.mode is set to cloud (local MLX models themselves run offline).",
+                "Local usage_history only; no oMLX cloud telemetry",
+                None,
+                None,
+                details,
+            )
+        return _privacy_pack(
+            self,
+            "private",
+            "Local MLX",
+            "On-device Apple Silicon inference — prompts stay local.",
+            "Local usage_history only; no external telemetry",
+            None,
+            None,
+            details,
+        )
+
+    def settings_info(self):
+        cfg, err = load_json(self.settings_file)
+        editable = err is None and (cfg is None or isinstance(cfg, dict))
+        cfg = cfg if isinstance(cfg, dict) else {}
+        srv = cfg.get("server") if isinstance(cfg.get("server"), dict) else {}
+        mcp = cfg.get("mcp") if isinstance(cfg.get("mcp"), dict) else {}
+        cc = cfg.get("claude_code") if isinstance(cfg.get("claude_code"), dict) else {}
+        uh = cfg.get("usage") if isinstance(cfg.get("usage"), dict) else {}
+        host = srv.get("host") if isinstance(srv.get("host"), str) else "127.0.0.1"
+        expose_tools = bool(mcp.get("expose_tools", True))
+        cc_mode = cc.get("mode") if isinstance(cc.get("mode"), str) else "local"
+        uh_on = bool(uh.get("usage_history", True))
+        controls = [
+            {
+                "key": "server.host",
+                "label": "Server bind host",
+                "type": "select",
+                "value": host if host in ("127.0.0.1", "0.0.0.0") else "127.0.0.1",
+                "options": ["127.0.0.1", "0.0.0.0"],
+                "warn": ["0.0.0.0"],
+            },
+            {
+                "key": "mcp.expose_tools",
+                "label": "Expose MCP tools",
+                "type": "bool",
+                "value": expose_tools,
+                "warn": [True],
+            },
+            {
+                "key": "claude_code.mode",
+                "label": "Claude Code routing",
+                "type": "select",
+                "value": cc_mode if cc_mode in ("local", "cloud") else "local",
+                "options": ["local", "cloud"],
+                "warn": ["cloud"],
+            },
+            {
+                "key": "usage.usage_history",
+                "label": "Record local usage history",
+                "type": "bool",
+                "value": uh_on,
+                "warn": [],
+            },
+        ]
+        return _settings_pack(cc_mode, host, editable=editable, controls=controls if editable else [])
+
+    def set_setting(self, key: str, value):
+        if self.settings_file.is_file():
+            data, err = load_json(self.settings_file)
+            if err or not isinstance(data, dict):
+                raise ValueError(f"cannot parse {self.settings_file}: {err}")
+        else:
+            data = {}
+        if key == "server.host":
+            if value not in ("127.0.0.1", "0.0.0.0"):
+                raise ValueError(f"invalid server.host: {value}")
+            srv = data.setdefault("server", {})
+            if not isinstance(srv, dict):
+                raise ValueError("server is not an object")
+            srv["host"] = value
+        elif key == "mcp.expose_tools":
+            if not isinstance(value, bool):
+                raise ValueError("mcp.expose_tools must be boolean")
+            mcp = data.setdefault("mcp", {})
+            if not isinstance(mcp, dict):
+                raise ValueError("mcp is not an object")
+            mcp["expose_tools"] = value
+        elif key == "claude_code.mode":
+            if value not in ("local", "cloud"):
+                raise ValueError(f"invalid claude_code.mode: {value}")
+            cc = data.setdefault("claude_code", {})
+            if not isinstance(cc, dict):
+                raise ValueError("claude_code is not an object")
+            cc["mode"] = value
+        elif key == "usage.usage_history":
+            if not isinstance(value, bool):
+                raise ValueError("usage.usage_history must be boolean")
+            uh = data.setdefault("usage", {})
+            if not isinstance(uh, dict):
+                raise ValueError("usage is not an object")
+            uh["usage_history"] = value
+        else:
+            raise ValueError(f"unknown oMLX setting: {key}")
+        self.backups.write_json(self.settings_file, data, 0o600)
+        return 1
+
+    def config_paths(self) -> list[Path]:
+        return [self.root]
+
+    def _install_plan(self):
+        return _desktop_install_plan(
+            self,
+            mac_app="oMLX",
+            cli_name="omlx",
+            config_dir=self.root,
+            running=proc_running(("oMLX", "omlx")),
+            download_url="https://github.com/jundot/omlx/releases",
+            mac_only_note="oMLX is a macOS Apple Silicon app.",
+        )
+
+    def install_info(self):
+        return self._install_plan()[0]
+
+    def install(self):
+        pack, install_argv, _ = self._install_plan()
+        return _exec_cli_install(self, pack, install_argv)
+
+    def uninstall(self):
+        pack, _, uninst_argv = self._install_plan()
+        return _exec_cli_uninstall(self, pack, uninst_argv, [], ())
+
+
+class GeminiCLITool:
+    id = "gemini"
+    name = "Gemini CLI"
+
+    def __init__(self, home: Path, backups: Backups):
+        self.home = home
+        self.backups = backups
+        self.root = home / ".gemini"
+        self.settings_file = self.root / "settings.json"
+        self.trusted_file = self.root / "trustedFolders.json"
+        self.known_files: set[str] = set()
+        self.known_paths: set[str] = set()
+
+    def _read_trust_entries(self):
+        data, err = load_json(self.trusted_file)
+        entries: list[tuple[str, bool | None, str]] = []
+        if isinstance(data, dict):
+            tf_list = data.get("trustedFolders")
+            if isinstance(tf_list, list):
+                for p in tf_list:
+                    if isinstance(p, str) and p:
+                        entries.append((p, True, "trusted"))
+            else:
+                for p, status in data.items():
+                    if not isinstance(p, str) or not p:
+                        continue
+                    if isinstance(status, str):
+                        up = status.upper()
+                        if up in ("TRUST_FOLDER", "TRUST_PARENT"):
+                            entries.append((p, True, status.lower().replace("_", " ")))
+                        elif up == "DO_NOT_TRUST":
+                            entries.append((p, False, "do not trust"))
+                        else:
+                            entries.append((p, None, status))
+                    elif status is True:
+                        entries.append((p, True, "trusted"))
+                    elif status is False:
+                        entries.append((p, False, "do not trust"))
+        return entries, err
+
+    def scan(self):
+        self.known_files = set()
+        self.known_paths = set()
+        entries, terr = self._read_trust_entries()
+        projects = []
+        seen = set()
+        for path, trusted, label in entries:
+            if path in seen:
+                continue
+            seen.add(path)
+            self.known_paths.add(path)
+            p = Path(path)
+            projects.append({
+                "path": path,
+                "exists": p.is_dir(),
+                "trusted": trusted,
+                "trustLabel": label,
+                "wide": is_wide(path, self.home),
+                "source": "record",
+                "forgettable": True,
+                "legacy": [],
+                "files": [],
+            })
+
+        globals_ = []
+        pure, serr_pure = load_json(self.settings_file)
+        editable = serr_pure is None and (pure is None or isinstance(pure, dict))
+        cfg = pure if editable else load_jsonc(self.settings_file)[0]
+        serr = None if editable else load_jsonc(self.settings_file)[1]
+        tools_cfg = cfg.get("tools") if isinstance(cfg, dict) and isinstance(cfg.get("tools"), dict) else {}
+        sec_cfg = cfg.get("security") if isinstance(cfg, dict) and isinstance(cfg.get("security"), dict) else {}
+        gen_cfg = cfg.get("general") if isinstance(cfg, dict) and isinstance(cfg.get("general"), dict) else {}
+        rules = {}
+        allowed = rule_list(tools_cfg.get("allowed"))
+        excluded = rule_list(tools_cfg.get("exclude"))
+        if allowed:
+            rules["allow"] = allowed
+        if excluded:
+            rules["deny"] = excluded
+        if editable and rules and self.settings_file.is_file():
+            self.known_files.add(str(self.settings_file))
+        if rules or serr is not None:
+            globals_.append(file_entry(self.settings_file, "user", rules, serr, (set(GEMINI_KINDS) & set(rules)) if editable else set()))
+
+        running = proc_running(("gemini",))
+        warnings = []
+        if terr:
+            warnings.append(f"Cannot parse {self.trusted_file.name}: {terr}")
+        if serr:
+            warnings.append(f"Cannot parse {self.settings_file.name}: {serr}")
+        ft_cfg = sec_cfg.get("folderTrust") if isinstance(sec_cfg.get("folderTrust"), dict) else {}
+        if isinstance(cfg, dict) and ft_cfg.get("enabled") is False:
+            warnings.append("Gemini CLI security.folderTrust.enabled is false.")
+        ap_mode = gen_cfg.get("defaultApprovalMode") if isinstance(gen_cfg.get("defaultApprovalMode"), str) else "default"
+        if ap_mode in ("yolo", "auto_edit"):
+            warnings.append(f"Gemini CLI defaultApprovalMode is {ap_mode}.")
+        wide = [pr["path"] for pr in projects if pr["wide"] and pr["trusted"]]
+        if wide:
+            warnings.append("Gemini CLI trusts a wide folder (" + ", ".join(wide) + ").")
+        if running:
+            warnings.append("Gemini CLI is running and may update ~/.gemini files.")
+
+        return ClaudeTool._pack(self, projects, globals_, warnings, str(self.settings_file), running, ap_mode)
+
+    def untrust(self, path):
+        if path not in self.known_paths:
+            raise PermissionError("path not in last scan")
+        return self.forget([path])
+
+    def forget(self, paths):
+        targets = {p for p in paths if p in self.known_paths}
+        if not targets or not self.trusted_file.is_file():
+            return 0
+        data, err = load_json(self.trusted_file)
+        if err or not isinstance(data, dict):
+            raise ValueError(f"cannot parse {self.trusted_file}: {err}")
+        removed = 0
+        tf_list = data.get("trustedFolders")
+        if isinstance(tf_list, list):
+            kept = [p for p in tf_list if p not in targets]
+            removed = len(tf_list) - len(kept)
+            if removed:
+                data["trustedFolders"] = kept
+        else:
+            for p in targets:
+                if p in data:
+                    data.pop(p, None)
+                    removed += 1
+        if removed:
+            self.backups.write_json(self.trusted_file, data, 0o600)
+        return removed
+
+    def missing(self):
+        entries, err = self._read_trust_entries()
+        if err:
+            return []
+        return [p for p, _, _ in entries if not Path(p).is_dir()]
+
+    def remove_rule(self, file, kind, rule):
+        if file not in self.known_files:
+            raise PermissionError("file not in last scan")
+        if kind not in GEMINI_KINDS:
+            raise ValueError("bad kind")
+        f = Path(file)
+        data, err = load_json(f)
+        if err or not isinstance(data, dict):
+            raise ValueError(f"cannot parse {file}: {err}")
+        tkey = "allowed" if kind == "allow" else "exclude"
+        tools_cfg = data.get("tools")
+        if not isinstance(tools_cfg, dict) or not isinstance(tools_cfg.get(tkey), list) or rule not in tools_cfg[tkey]:
+            raise KeyError(rule)
+        tools_cfg[tkey].remove(rule)
+        if not tools_cfg[tkey]:
+            tools_cfg.pop(tkey, None)
+        self.backups.write_json(f, data)
+        return 1
+
+    def add_rule(self, kind: str, rule: str):
+        if kind not in GEMINI_KINDS:
+            raise ValueError("bad kind")
+        rule = str(rule or "").strip()
+        if not rule:
+            raise ValueError("rule cannot be empty")
+        if self.settings_file.is_file():
+            data, err = load_json(self.settings_file)
+            if err or not isinstance(data, dict):
+                raise ValueError(f"cannot parse {self.settings_file}: {err}")
+        else:
+            data = {}
+        tools_cfg = data.setdefault("tools", {})
+        if not isinstance(tools_cfg, dict):
+            raise ValueError("tools is not an object")
+        tkey = "allowed" if kind == "allow" else "exclude"
+        items = tools_cfg.setdefault(tkey, [])
+        if not isinstance(items, list):
+            raise ValueError(f"tools.{tkey} is not a list")
+        if rule not in items:
+            items.append(rule)
+        self.backups.write_json(self.settings_file, data)
+        return 1
+
+    def usage(self):
+        entries, _ = self._read_trust_entries()
+        cfg, _ = load_jsonc(self.settings_file)
+        cfg = cfg if isinstance(cfg, dict) else {}
+        gen = cfg.get("general") if isinstance(cfg.get("general"), dict) else {}
+        stats = []
+        if entries:
+            stats.append({"label": "Trusted folders", "value": str(sum(1 for _, t, _ in entries if t))})
+        if isinstance(gen.get("defaultApprovalMode"), str):
+            stats.append({"label": "Approval", "value": gen["defaultApprovalMode"]})
+        if isinstance(cfg.get("model"), dict) and isinstance(cfg["model"].get("name"), str):
+            stats.append({"label": "Model", "value": cfg["model"]["name"]})
+        if not stats and not self.settings_file.is_file():
+            return _usage_pack(self, "unavailable", "~/.gemini/settings.json", note="No Gemini CLI config found.")
+        return _usage_pack(self, "local", "Gemini CLI config", note="Folder trust & approval configuration.", stats=stats)
+
+    def version_info(self):
+        cli = _find_cli("gemini", self.home)
+        if not cli:
+            return _version_pack(self, None, None, False, "gemini", can_update=False, note="gemini CLI not found.")
+        installed, ierr = _run_cli_version(cli)
+        latest, lerr = _fetch_npm_latest("@google/gemini-cli")
+        avail = _version_lt(installed, latest)
+        note = f"Check failed: {lerr}" if lerr else (ierr if not installed else None)
+        return _version_pack(self, installed, latest, avail, "npm (@google/gemini-cli)", note=note, update_cmd="npm install -g @google/gemini-cli")
+
+    def update(self):
+        cli = _find_cli("gemini", self.home)
+        if not cli:
+            raise FileNotFoundError("gemini CLI not found")
+        pm = _detect_pkg_managers(self.home)
+        method, _, _ = _detect_install_method(cli, self.home, npm_pkg="@google/gemini-cli", brew_formula="gemini-cli")
+        if method == "brew" and pm.get("brew"):
+            return _run_update_cmd(self, [pm["brew"], "upgrade", "gemini-cli"])
+        if pm.get("npm"):
+            return _run_update_cmd(self, [pm["npm"], "install", "-g", "@google/gemini-cli"])
+        raise RuntimeError("No npm or brew package manager found to update Gemini CLI.")
+
+    def privacy(self):
+        cfg, _ = load_jsonc(self.settings_file)
+        cfg = cfg if isinstance(cfg, dict) else {}
+        usage_stats = cfg.get("usageStatisticsEnabled")
+        telem_off = usage_stats is False
+        _, pure_err = load_json(self.settings_file)
+        can_disable = (not telem_off) and (pure_err is None)
+        details = [f"usageStatisticsEnabled={usage_stats if usage_stats is not None else 'true (default)'}"]
+        return _privacy_pack(
+            self,
+            "account" if telem_off else "telemetry",
+            "Check account" if telem_off else "Telemetry on",
+            "Model data controls depend on your Google account / API tier.",
+            "Usage statistics disabled locally" if telem_off else "Usage statistics enabled (default — set usageStatisticsEnabled: false)",
+            "https://myactivity.google.com/",
+            "Google Privacy",
+            details,
+            can_disable,
+            'Sets "usageStatisticsEnabled": false in ~/.gemini/settings.json (backed up first).' if can_disable else None,
+        )
+
+    def disable_telemetry(self):
+        if self.settings_file.is_file():
+            data, err = load_json(self.settings_file)
+            if err or not isinstance(data, dict):
+                raise ValueError(f"cannot parse {self.settings_file}: {err}")
+        else:
+            data = {}
+        data["usageStatisticsEnabled"] = False
+        self.backups.write_json(self.settings_file, data)
+        return 1
+
+    def settings_info(self):
+        pure, err = load_json(self.settings_file)
+        editable = err is None and (pure is None or isinstance(pure, dict))
+        cfg = pure if editable else load_jsonc(self.settings_file)[0]
+        cfg = cfg if isinstance(cfg, dict) else {}
+        gen = cfg.get("general") if isinstance(cfg.get("general"), dict) else {}
+        sec = cfg.get("security") if isinstance(cfg.get("security"), dict) else {}
+        ft = sec.get("folderTrust") if isinstance(sec.get("folderTrust"), dict) else {}
+        tools_cfg = cfg.get("tools") if isinstance(cfg.get("tools"), dict) else {}
+        ap_mode = gen.get("defaultApprovalMode") if isinstance(gen.get("defaultApprovalMode"), str) else "default"
+        ft_on = bool(ft.get("enabled", False))
+        sb_raw = tools_cfg.get("sandbox")
+        sb_on = bool(sb_raw)
+        usage_on = cfg.get("usageStatisticsEnabled") is not False
+        controls = [
+            {
+                "key": "general.defaultApprovalMode",
+                "label": "Default approval mode",
+                "type": "select",
+                "value": ap_mode if ap_mode in ("default", "auto_edit", "plan") else "default",
+                "options": ["default", "auto_edit", "plan"],
+                "warn": ["auto_edit"],
+            },
+            {
+                "key": "security.folderTrust.enabled",
+                "label": "Folder trust enabled",
+                "type": "bool",
+                "value": ft_on,
+                "warn": [False],
+            },
+            {
+                "key": "tools.sandbox",
+                "label": "Tool sandbox enabled",
+                "type": "bool",
+                "value": sb_on,
+                "warn": [False],
+            },
+            {
+                "key": "usageStatisticsEnabled",
+                "label": "Usage statistics telemetry",
+                "type": "bool",
+                "value": usage_on,
+                "warn": [True],
+            },
+        ]
+        return _settings_pack(
+            ap_mode,
+            "sandbox on" if sb_on else "sandbox off",
+            editable=editable,
+            controls=controls if editable else [],
+            add_rule_kinds=GEMINI_KINDS if editable else [],
+            rule_placeholder="e.g. run_shell_command(git status)",
+        )
+
+    def set_setting(self, key: str, value):
+        if self.settings_file.is_file():
+            data, err = load_json(self.settings_file)
+            if err or not isinstance(data, dict):
+                raise ValueError(f"cannot parse {self.settings_file}: {err}")
+        else:
+            data = {}
+        if key == "general.defaultApprovalMode":
+            if value not in ("default", "auto_edit", "plan"):
+                raise ValueError(f"invalid defaultApprovalMode: {value}")
+            gen = data.setdefault("general", {})
+            if not isinstance(gen, dict):
+                raise ValueError("general is not an object")
+            gen["defaultApprovalMode"] = value
+        elif key == "security.folderTrust.enabled":
+            if not isinstance(value, bool):
+                raise ValueError("security.folderTrust.enabled must be boolean")
+            sec = data.setdefault("security", {})
+            if not isinstance(sec, dict):
+                raise ValueError("security is not an object")
+            ft = sec.setdefault("folderTrust", {})
+            if not isinstance(ft, dict):
+                raise ValueError("security.folderTrust is not an object")
+            ft["enabled"] = value
+        elif key == "tools.sandbox":
+            if not isinstance(value, bool):
+                raise ValueError("tools.sandbox must be boolean")
+            tools_cfg = data.setdefault("tools", {})
+            if not isinstance(tools_cfg, dict):
+                raise ValueError("tools is not an object")
+            tools_cfg["sandbox"] = value
+        elif key == "usageStatisticsEnabled":
+            if not isinstance(value, bool):
+                raise ValueError("usageStatisticsEnabled must be boolean")
+            data["usageStatisticsEnabled"] = value
+        else:
+            raise ValueError(f"unknown Gemini CLI setting: {key}")
+        self.backups.write_json(self.settings_file, data)
+        return 1
+
+    def config_paths(self) -> list[Path]:
+        # Only remove Gemini CLI config files — never touch ~/.gemini/antigravity-cli.
+        return [self.settings_file, self.trusted_file]
+
+    def _install_plan(self):
+        return _cli_install_plan(
+            self,
+            "gemini",
+            self.settings_file,
+            proc_running(("gemini",)),
+            npm_pkg="@google/gemini-cli",
+            brew_formula="gemini-cli",
+            native_roots=((".local", "bin"),),
+            install_order=("npm", "brew"),
+        )
+
+    def install_info(self):
+        return self._install_plan()[0]
+
+    def install(self):
+        pack, install_argv, _, _, _ = self._install_plan()
+        return _exec_cli_install(self, pack, install_argv)
+
+    def uninstall(self):
+        pack, _, uninst_argv, native_paths, native_roots = self._install_plan()
+        return _exec_cli_uninstall(self, pack, uninst_argv, native_paths, native_roots)
+
+
+class CursorTool:
+    id = "cursor"
+    name = "Cursor"
+
+    def __init__(self, home: Path, backups: Backups):
+        self.home = home
+        self.backups = backups
+        self.cursor_dir = home / ".cursor"
+        self.mcp_file = self.cursor_dir / "mcp.json"
+        if sys.platform == "win32":
+            appdata = os.environ.get("APPDATA") if home == Path.home() else None
+            self.user_dir = (Path(appdata) / "Cursor" / "User") if appdata else (home / "AppData" / "Roaming" / "Cursor" / "User")
+        elif sys.platform == "darwin":
+            self.user_dir = home / "Library" / "Application Support" / "Cursor" / "User"
+        else:
+            self.user_dir = home / ".config" / "Cursor" / "User"
+        self.trust_db = self.user_dir / "globalStorage" / "state.vscdb"
+        self.settings_file = self.user_dir / "settings.json"
+        self.known_files: set[str] = set()
+        self.known_paths: set[str] = set()
+
+    def _read_trust_model(self):
+        if not self.trust_db.is_file():
+            return [], None
+        conn = None
+        try:
+            conn = _sqlite_ro(self.trust_db, timeout=2.0)
+            row = conn.execute("SELECT value FROM ItemTable WHERE key = 'content.trust.model.key'").fetchone()
+            if not row or row[0] is None:
+                return [], None
+            raw = row[0].decode("utf-8", "replace") if isinstance(row[0], bytes) else str(row[0])
+            data = json.loads(raw)
+            items = data.get("uriTrustInfo") if isinstance(data, dict) else []
+            return ([x for x in items if isinstance(x, dict)] if isinstance(items, list) else []), None
+        except (sqlite3.Error, json.JSONDecodeError) as e:
+            return [], str(e)
+        finally:
+            if conn is not None:
+                conn.close()
+
+    def scan(self):
+        self.known_files = set()
+        self.known_paths = set()
+        items, db_err = self._read_trust_model()
+        projects = []
+        seen = set()
+        for item in items:
+            if item.get("trusted") is not True:
+                continue
+            path, is_remote = _uri_key_from_item(item)
+            if not path or path in seen:
+                continue
+            seen.add(path)
+            self.known_paths.add(path)
+            exists = True if is_remote else Path(path).is_dir()
+            projects.append({
+                "path": path,
+                "exists": exists,
+                "trusted": True,
+                "trustLabel": "trusted (remote)" if is_remote else "trusted",
+                "wide": False if is_remote else is_wide(path, self.home),
+                "source": "remote" if is_remote else "record",
+                "forgettable": True,
+                "legacy": [],
+                "files": [],
+            })
+
+        globals_ = []
+        trust_disabled = False
+        if self.settings_file.is_file():
+            cfg, serr = load_jsonc(self.settings_file)
+            s_rules = {}
+            if isinstance(cfg, dict):
+                t_items = [f"{k} = {json.dumps(cfg[k], ensure_ascii=False)}" for k in sorted(cfg) if k.startswith("security.workspace.trust.")]
+                if t_items:
+                    s_rules["trust"] = t_items
+                trust_disabled = cfg.get("security.workspace.trust.enabled") is False
+            if s_rules or serr is not None:
+                globals_.append(file_entry(self.settings_file, "user settings", s_rules, serr, set()))
+        m_entry = _mcp_json_entry(self.mcp_file, self.known_files)
+        if m_entry:
+            globals_.append(m_entry)
+
+        running = proc_running(("Cursor.exe",)) if sys.platform == "win32" else proc_running((), ("Cursor.app/Contents/MacOS/Cursor",))
+        warnings = []
+        if db_err:
+            warnings.append(f"Cannot read {self.trust_db.name}: {db_err}")
+        if trust_disabled:
+            warnings.append("Cursor Workspace Trust is disabled globally (security.workspace.trust.enabled = false).")
+        wide = [p["path"] for p in projects if p["wide"] and p["trusted"]]
+        if wide:
+            warnings.append("Cursor trusts a wide folder (" + ", ".join(wide) + ").")
+        if running:
+            warnings.append("Cursor is running and may overwrite state.vscdb on exit.")
+        return ClaudeTool._pack(self, projects, globals_, warnings, str(self.trust_db), running, None)
+
+    def untrust(self, path):
+        if path not in self.known_paths:
+            raise PermissionError("path not in last scan")
+        return self.forget([path])
+
+    def forget(self, paths):
+        targets = {p for p in paths if p in self.known_paths}
+        if not targets or not self.trust_db.is_file():
+            return 0
+        conn = sqlite3.connect(str(self.trust_db), timeout=5.0)
+        try:
+            row = conn.execute("SELECT value FROM ItemTable WHERE key = 'content.trust.model.key'").fetchone()
+            if not row or row[0] is None:
+                return 0
+            raw = row[0].decode("utf-8", "replace") if isinstance(row[0], bytes) else str(row[0])
+            data = json.loads(raw)
+            infos = data.get("uriTrustInfo") if isinstance(data, dict) else None
+            if not isinstance(infos, list):
+                return 0
+            kept = []
+            removed = []
+            for item in infos:
+                if isinstance(item, dict) and _uri_key_from_item(item)[0] in targets:
+                    removed.append(item)
+                else:
+                    kept.append(item)
+            if not removed:
+                return 0
+            stamp = time.strftime("%Y%m%d-%H%M%S") + f"-{time.time_ns() % 10**6:06d}"
+            self.backups.write_json(
+                self.backups.root / f"cursor_trust.{stamp}.json",
+                {"db": str(self.trust_db), "removed": removed, "previous": data},
+            )
+            data["uriTrustInfo"] = kept
+            payload = json.dumps(data, separators=(",", ":"), ensure_ascii=False)
+            conn.execute("UPDATE ItemTable SET value = ? WHERE key = 'content.trust.model.key'", (payload,))
+            conn.commit()
+            return len({_uri_key_from_item(item)[0] for item in removed})
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def missing(self):
+        items, _ = self._read_trust_model()
+        out = []
+        for item in items:
+            if item.get("trusted") is not True:
+                continue
+            path, is_remote = _uri_key_from_item(item)
+            if not is_remote and path and path not in out and not Path(path).is_dir():
+                out.append(path)
+        return out
+
+    def remove_rule(self, file, kind, rule):
+        if file not in self.known_files:
+            raise PermissionError("file not in last scan")
+        if kind != "mcpServers":
+            raise ValueError("bad kind")
+        return _remove_mcp_server(Path(file), rule, self.backups)
+
+    def usage(self):
+        items, _ = self._read_trust_model()
+        trusted_n = sum(1 for item in items if isinstance(item, dict) and item.get("trusted") is True)
+        mcp_data, _ = load_jsonc(self.mcp_file)
+        mcp_n = len(mcp_data.get("mcpServers")) if isinstance(mcp_data, dict) and isinstance(mcp_data.get("mcpServers"), dict) else 0
+        stats = []
+        if trusted_n or self.trust_db.is_file():
+            stats.append({"label": "Trusted folders", "value": str(trusted_n)})
+        if mcp_n or self.mcp_file.is_file():
+            stats.append({"label": "MCP servers", "value": str(mcp_n)})
+        if not stats:
+            return _usage_pack(self, "unavailable", "Cursor storage", note="No Cursor config or storage found.")
+        return _usage_pack(self, "local", "Cursor storage", note="IDE workspace trust & MCP server count.", stats=stats)
+
+    def version_info(self):
+        installed = None
+        ierr = None
+        if sys.platform == "darwin":
+            installed, ierr = _mac_app_version("Cursor", self.home)
+        elif sys.platform == "win32":
+            exe = _win_app_exe("cursor")
+            if exe:
+                pkg = Path(exe).parent / "resources" / "app" / "package.json"
+                data, err = load_json(pkg)
+                if isinstance(data, dict):
+                    installed, _ = _parse_semver(data.get("version"))
+                elif err:
+                    ierr = err
+        if not installed:
+            cli = _find_cli("cursor", self.home)
+            if cli:
+                installed, ierr = _run_cli_version(cli)
+        if not installed:
+            return _version_pack(self, None, None, False, "Cursor", can_update=False, note=ierr or "Cursor not found.")
+        return _version_pack(self, installed, None, False, "Cursor.app", can_update=False, note="Updates managed inside Cursor.")
+
+    def update(self):
+        raise RuntimeError("Cursor manages its own updates.")
+
+    def privacy(self):
+        scfg, _ = load_jsonc(self.settings_file)
+        tl = scfg.get("telemetry.telemetryLevel") if isinstance(scfg, dict) else None
+        telem_off = tl == "off"
+        _, serr_pure = load_json(self.settings_file)
+        can_disable = (not telem_off) and (serr_pure is None)
+        return _privacy_pack(
+            self,
+            "account" if telem_off else "telemetry",
+            "Check account" if telem_off else "Telemetry on",
+            "Account setting — manage Privacy Mode inside Cursor Settings.",
+            "Disabled locally (telemetryLevel=off)" if telem_off else f"telemetryLevel={tl or 'all (default)'}",
+            "https://www.cursor.com/settings",
+            "Cursor Privacy",
+            [f"telemetry.telemetryLevel={tl or 'all (default)'}"],
+            can_disable,
+            'Sets "telemetry.telemetryLevel": "off" in Cursor User/settings.json (backed up first).' if can_disable else None,
+        )
+
+    def disable_telemetry(self):
+        if self.settings_file.is_file():
+            data, err = load_json(self.settings_file)
+            if err or not isinstance(data, dict):
+                raise ValueError(f"cannot parse {self.settings_file}: {err}")
+        else:
+            data = {}
+        data["telemetry.telemetryLevel"] = "off"
+        self.backups.write_json(self.settings_file, data)
+        return 1
+
+    def settings_info(self):
+        _, serr_pure = load_json(self.settings_file)
+        editable = serr_pure is None
+        scfg, _ = load_jsonc(self.settings_file)
+        scfg = scfg if isinstance(scfg, dict) else {}
+        wt = scfg.get("security.workspace.trust.enabled") is not False
+        tl = scfg.get("telemetry.telemetryLevel") if isinstance(scfg.get("telemetry.telemetryLevel"), str) else "all"
+        controls = [
+            {
+                "key": "security.workspace.trust.enabled",
+                "label": "Workspace Trust enabled",
+                "type": "bool",
+                "value": wt,
+                "warn": [False],
+            },
+            {
+                "key": "telemetry.telemetryLevel",
+                "label": "Telemetry level",
+                "type": "select",
+                "value": tl if tl in ("off", "crash", "error", "all") else "all",
+                "options": ["off", "crash", "error", "all"],
+                "warn": ["all"],
+            },
+        ]
+        return _settings_pack(
+            "trust on" if wt else "trust off",
+            f"telemetry {tl}",
+            editable=editable,
+            controls=controls if editable else [],
+        )
+
+    def set_setting(self, key: str, value):
+        if self.settings_file.is_file():
+            data, err = load_json(self.settings_file)
+            if err or not isinstance(data, dict):
+                raise ValueError(f"cannot parse {self.settings_file}: {err}")
+        else:
+            data = {}
+        if key == "security.workspace.trust.enabled":
+            if not isinstance(value, bool):
+                raise ValueError("security.workspace.trust.enabled must be boolean")
+            data[key] = value
+        elif key == "telemetry.telemetryLevel":
+            if value not in ("off", "crash", "error", "all"):
+                raise ValueError(f"invalid telemetryLevel: {value}")
+            data[key] = value
+        else:
+            raise ValueError(f"unknown Cursor setting: {key}")
+        self.backups.write_json(self.settings_file, data)
+        return 1
+
+    def config_paths(self) -> list[Path]:
+        return [self.user_dir, self.cursor_dir]
+
+    def _install_plan(self):
+        return _desktop_install_plan(
+            self,
+            mac_app="Cursor",
+            cli_name="cursor",
+            config_dir=self.user_dir if self.user_dir.exists() else self.cursor_dir,
+            running=proc_running(("Cursor.exe",)) if sys.platform == "win32" else proc_running((), ("Cursor.app/Contents/MacOS/Cursor",)),
+            brew_cask="cursor",
+            winget_id="Anysphere.Cursor",
+            download_url="https://cursor.com/downloads",
+        )
+
+    def install_info(self):
+        return self._install_plan()[0]
+
+    def install(self):
+        pack, install_argv, _ = self._install_plan()
+        return _exec_cli_install(self, pack, install_argv)
+
+    def uninstall(self):
+        pack, _, uninst_argv = self._install_plan()
+        return _exec_cli_uninstall(self, pack, uninst_argv, [], ())
+
+
+class LMStudioTool:
+    id = "lmstudio"
+    name = "LM Studio"
+
+    def __init__(self, home: Path, backups: Backups):
+        self.home = home
+        self.backups = backups
+        self.root = home / ".lmstudio"
+        self.settings_file = self.root / "settings.json"
+        self.mcp_file = self.root / "mcp.json"
+        self.known_files: set[str] = set()
+        self.known_paths: set[str] = set()
+
+    def _models_dir(self, cfg: dict | None) -> str | None:
+        if isinstance(cfg, dict) and isinstance(cfg.get("downloadsFolder"), str) and cfg["downloadsFolder"].strip():
+            return cfg["downloadsFolder"]
+        default_dir = self.root / "models"
+        if default_dir.is_dir():
+            return str(default_dir)
+        return None
+
+    def scan(self):
+        self.known_files = set()
+        self.known_paths = set()
+        cfg, serr = load_jsonc(self.settings_file)
+        projects = []
+        mdir = self._models_dir(cfg)
+        if mdir:
+            self.known_paths.add(mdir)
+            projects.append({
+                "path": mdir,
+                "exists": Path(mdir).is_dir(),
+                "trusted": True,
+                "trustLabel": "models dir",
+                "wide": is_wide(mdir, self.home),
+                "source": "models",
+                "forgettable": False,
+                "legacy": [],
+                "files": [],
+            })
+
+        globals_ = []
+        dev = cfg.get("developer") if isinstance(cfg, dict) and isinstance(cfg.get("developer"), dict) else {}
+        if self.settings_file.is_file() or serr is not None:
+            s_items = []
+            if isinstance(cfg, dict):
+                if "enableLocalService" in cfg:
+                    s_items.append(f"enableLocalService = {bool(cfg.get('enableLocalService'))}")
+                for k in ("serveOnLocalNetwork", "enableCORS"):
+                    if k in dev:
+                        s_items.append(f"developer.{k} = {bool(dev.get(k))}")
+            if s_items or serr is not None:
+                globals_.append(file_entry(self.settings_file, "user settings", {"settings": s_items} if s_items else {}, serr, set()))
+        m_entry = _mcp_json_entry(self.mcp_file, self.known_files)
+        if m_entry:
+            globals_.append(m_entry)
+
+        running = proc_running(("LM Studio", "LM Studio.exe", "lms"))
+        warnings = []
+        if serr:
+            warnings.append(f"Cannot parse {self.settings_file.name}: {serr}")
+        if dev.get("serveOnLocalNetwork") is True:
+            warnings.append("LM Studio serveOnLocalNetwork is enabled (LAN access to local server).")
+        if dev.get("enableCORS") is True:
+            warnings.append("LM Studio enableCORS is enabled (cross-origin requests allowed).")
+        if running:
+            warnings.append("LM Studio is running.")
+        mode = "LAN server" if dev.get("serveOnLocalNetwork") else ("localhost" if self.root.is_dir() else None)
+        return ClaudeTool._pack(self, projects, globals_, warnings, str(self.settings_file), running, mode)
+
+    def untrust(self, path):
+        raise ValueError("LM Studio model directory is configured in Settings")
+
+    def forget(self, paths):
+        raise ValueError("LM Studio model directory is configured in Settings")
+
+    def missing(self):
+        return []
+
+    def remove_rule(self, file, kind, rule):
+        if file not in self.known_files:
+            raise PermissionError("file not in last scan")
+        if kind != "mcpServers":
+            raise ValueError("bad kind")
+        return _remove_mcp_server(Path(file), rule, self.backups)
+
+    def usage(self):
+        if not self.root.is_dir():
+            return _usage_pack(self, "unavailable", "~/.lmstudio", note="No ~/.lmstudio directory found.")
+        cfg, _ = load_jsonc(self.settings_file)
+        mcp_data, _ = load_jsonc(self.mcp_file)
+        mcp_n = len(mcp_data.get("mcpServers")) if isinstance(mcp_data, dict) and isinstance(mcp_data.get("mcpServers"), dict) else 0
+        mdir = self._models_dir(cfg)
+        m_n = 0
+        if mdir and Path(mdir).is_dir():
+            try:
+                m_n = sum(1 for c in Path(mdir).iterdir() if c.is_dir() and not c.name.startswith("."))
+            except OSError:
+                pass
+        stats = [
+            {"label": "Models", "value": str(m_n)},
+            {"label": "MCP servers", "value": str(mcp_n)},
+        ]
+        return _usage_pack(self, "local", "~/.lmstudio", note="Local LLM server & MCP host configuration.", stats=stats)
+
+    def version_info(self):
+        installed = None
+        err = None
+        if sys.platform == "darwin":
+            installed, err = _mac_app_version("LM Studio", self.home)
+        if not installed:
+            cli = _find_cli("lms", self.home)
+            if cli:
+                installed, err = _run_cli_version(cli)
+        if not installed:
+            return _version_pack(self, None, None, False, "LM Studio", can_update=False, note=err or "LM Studio not found.")
+        return _version_pack(self, installed, None, False, "LM Studio.app", can_update=False, note="Updates managed inside LM Studio.")
+
+    def update(self):
+        raise RuntimeError("LM Studio manages its own updates.")
+
+    def privacy(self):
+        cfg, _ = load_jsonc(self.settings_file)
+        dev = cfg.get("developer") if isinstance(cfg, dict) and isinstance(cfg.get("developer"), dict) else {}
+        lan = bool(dev.get("serveOnLocalNetwork", False))
+        cors = bool(dev.get("enableCORS", False))
+        details = [f"serveOnLocalNetwork={lan}", f"enableCORS={cors}"]
+        return _privacy_pack(
+            self,
+            "private",
+            "Local models",
+            "Models run locally; audit MCP servers and LAN serving settings.",
+            "LAN server on" if lan else "Localhost only",
+            None,
+            None,
+            details,
+        )
+
+    def settings_info(self):
+        pure, err = load_json(self.settings_file)
+        editable = err is None and (pure is None or isinstance(pure, dict))
+        cfg = pure if editable else load_jsonc(self.settings_file)[0]
+        cfg = cfg if isinstance(cfg, dict) else {}
+        dev = cfg.get("developer") if isinstance(cfg.get("developer"), dict) else {}
+        local_svc = bool(cfg.get("enableLocalService", False))
+        lan = bool(dev.get("serveOnLocalNetwork", False))
+        cors = bool(dev.get("enableCORS", False))
+        controls = [
+            {
+                "key": "enableLocalService",
+                "label": "Local headless service",
+                "type": "bool",
+                "value": local_svc,
+                "warn": [True],
+            },
+            {
+                "key": "developer.serveOnLocalNetwork",
+                "label": "Serve on local network (LAN)",
+                "type": "bool",
+                "value": lan,
+                "warn": [True],
+            },
+            {
+                "key": "developer.enableCORS",
+                "label": "Enable CORS on local server",
+                "type": "bool",
+                "value": cors,
+                "warn": [True],
+            },
+        ]
+        return _settings_pack(
+            "service on" if local_svc else "manual",
+            "LAN exposed" if lan else "localhost only",
+            editable=editable,
+            controls=controls if editable else [],
+        )
+
+    def set_setting(self, key: str, value):
+        if not isinstance(value, bool):
+            raise ValueError(f"{key} must be boolean")
+        if self.settings_file.is_file():
+            data, err = load_json(self.settings_file)
+            if err or not isinstance(data, dict):
+                raise ValueError(f"cannot parse {self.settings_file}: {err}")
+        else:
+            data = {}
+        if key == "enableLocalService":
+            data[key] = value
+        elif key in ("developer.serveOnLocalNetwork", "developer.enableCORS"):
+            sub = key.split(".", 1)[1]
+            dev = data.setdefault("developer", {})
+            if not isinstance(dev, dict):
+                raise ValueError("developer is not an object")
+            dev[sub] = value
+        else:
+            raise ValueError(f"unknown LM Studio setting: {key}")
+        self.backups.write_json(self.settings_file, data)
+        return 1
+
+    def config_paths(self) -> list[Path]:
+        return [self.root]
+
+    def _install_plan(self):
+        return _desktop_install_plan(
+            self,
+            mac_app="LM Studio",
+            cli_name="lms",
+            config_dir=self.root,
+            running=proc_running(("LM Studio", "LM Studio.exe", "lms")),
+            brew_cask="lm-studio",
+            winget_id="ElementLabs.LMStudio",
+            download_url="https://lmstudio.ai/download",
+        )
+
+    def install_info(self):
+        return self._install_plan()[0]
+
+    def install(self):
+        pack, install_argv, _ = self._install_plan()
+        return _exec_cli_install(self, pack, install_argv)
+
+    def uninstall(self):
+        pack, _, uninst_argv = self._install_plan()
+        return _exec_cli_uninstall(self, pack, uninst_argv, [], ())
+
+
 class Monitor:
     def __init__(self, home: Path):
         self.home = home
@@ -4734,6 +6595,11 @@ class Monitor:
             OpenCodeTool(home, self.backups),
             VSCodeTool(home, self.backups),
             CopilotTool(home, self.backups),
+            OllamaTool(home, self.backups),
+            OMLXTool(home, self.backups),
+            GeminiCLITool(home, self.backups),
+            CursorTool(home, self.backups),
+            LMStudioTool(home, self.backups),
         ]
         self.by_id = {t.id: t for t in self.tools}
         self.lock = threading.Lock()
@@ -5231,6 +7097,7 @@ function renderWarnings(tools){
   document.getElementById('warn').innerHTML=urgent.join('')+nHtml;
 }
 function render(){if(!S)return;
+ const tu=document.getElementById('toggleUninst');if(tu)tu.classList.toggle('on',HIDE_UNINST);
  const isInst=id=>{if(!HIDE_UNINST||TOOL===id||!I||!I.tools)return true;const h=I.tools.find(x=>x.id===id);return !h||h.installed!==false;};
  const tools=S.tools.filter(t=>(TOOL==='all'||t.id===TOOL)&&isInst(t.id));
  document.getElementById('sub').textContent='Refreshed '+S.scannedAt+' · backups '+S.backupDir;
@@ -5302,8 +7169,10 @@ function collectToolRules(t){
 function renderSettings(){
   const el=document.getElementById('view-settings');
   if(!S||!el) return;
+  const isInst=id=>{if(!HIDE_UNINST||STOOL===id||!I||!I.tools)return true;const h=I.tools.find(x=>x.id===id);return !h||h.installed!==false;};
+  const visTools=S.tools.filter(t=>isInst(t.id));
   const sumCls=(v)=>/bypass|yolo|allow-all|always-approve|autopilot|danger|auto|off/i.test(String(v||''))?'t-wide':'t-ok';
-  const matrixRows=S.tools.map(t=>{
+  const matrixRows=visTools.map(t=>{
     const st=t.settings||{};
     const pr=t.privacy||{};
     const rules=collectToolRules(t);
@@ -5325,13 +7194,13 @@ function renderSettings(){
     </tr>`;
   }).join('');
 
-  const filterBtns=['all',...S.tools.map(t=>t.id)].map(id=>{
+  const filterBtns=['all',...visTools.map(t=>t.id)].map(id=>{
     const name=id==='all'?'All harnesses':S.tools.find(x=>x.id===id).name;
     return `<button data-stool="${id}" class="${STOOL===id?'on':''}">${esc(name)}</button>`;
   }).join('');
 
   const sq=SQ.toLowerCase();
-  const shown=S.tools.filter(t=>STOOL==='all'||t.id===STOOL);
+  const shown=visTools.filter(t=>STOOL==='all'||t.id===STOOL);
   const cards=shown.map(t=>{
     const st=t.settings||{};
     const pr=t.privacy||{};
@@ -5433,7 +7302,7 @@ function renderSettings(){
         <div class="sctrl"><label>Apply to</label><select data-sync="scope">
           <option value="active" ${SYNC_SCOPE==='active'?'selected':''}>Installed &amp; configured</option>
           <option value="installed" ${SYNC_SCOPE==='installed'?'selected':''}>Installed only</option>
-          <option value="all" ${SYNC_SCOPE==='all'?'selected':''}>All 7 harnesses</option>
+          <option value="all" ${SYNC_SCOPE==='all'?'selected':''}>All harnesses</option>
         </select></div>
       </div>
       <div class="sync-chips">${chips}</div>
@@ -5447,7 +7316,7 @@ function renderSettings(){
 
   el.innerHTML=`
     ${syncCard}
-    <div class="sec"><b>All harnesses · centralized permissions summary</b><span class="mut">Click a row to filter</span></div>
+    <div class="sec"><b>All harnesses · centralized permissions summary</b><div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><button class="sm ${HIDE_UNINST?'on':''}" id="toggleUninstSettings">Hide not-installed</button><span class="mut">Click a row to filter</span></div></div>
     <div class="stbl-wrap"><table class="stbl">
       <thead><tr><th>Harness</th><th>Mode</th><th>Sandbox</th><th>Data / Privacy</th><th>Allow</th><th>Ask / Deny</th><th>Trusted</th><th>Primary Config</th></tr></thead>
       <tbody>${matrixRows}</tbody>
@@ -5864,7 +7733,7 @@ document.addEventListener('click',async e=>{const t=e.target;
    if(TAB==='harnesses') renderHarnesses();
    return;
  }
- if(t.id==='toggleUninst'){HIDE_UNINST=!HIDE_UNINST;t.classList.toggle('on',HIDE_UNINST);render();return}
+ if(t.id==='toggleUninst'||t.id==='toggleUninstSettings'){HIDE_UNINST=!HIDE_UNINST;render();return}
  if(t.id==='refreshInstalls'){return loadInstalls()}
  if(t.dataset.inst){return runInstall(t.dataset.inst)}
  if(t.dataset.uninst){return runUninstall(t.dataset.uninst)}
@@ -5963,7 +7832,10 @@ document.addEventListener('click',async e=>{const t=e.target;
       codex:'Remove Codex trust for '+p+'?\nChatGPT will ask the next time you open this folder.',
       opencode:'Remove OpenCode project registration for '+p+'?\nSession history in opencode.db is left in place.',
       vscode:'Remove VS Code Workspace Trust for '+p+'?\nVS Code will ask again next time you open this folder.'+vscWarn,
-      copilot:'Remove Copilot CLI trust for '+p+'?\nCopilot CLI will ask again next time you open this folder. Session history is left in place.'
+      copilot:'Remove Copilot CLI trust for '+p+'?\nCopilot CLI will ask again next time you open this folder. Session history is left in place.',
+      ollama:'Clear Ollama working_dir ('+p+') in db.sqlite?\nModels are untouched.',
+      gemini:'Remove Gemini CLI trust for '+p+'?\nGemini CLI will ask again next time you open this folder.',
+      cursor:'Remove Cursor Workspace Trust for '+p+'?\nCursor will ask again next time you open this folder.'
     }[tool]||('Untrust '+p+'?');
     if(confirm(msg)){await api('/api/untrust',{tool,path:p});load()} return;
   }
@@ -5976,6 +7848,9 @@ document.addEventListener('click',async e=>{const t=e.target;
     else if(tool==='opencode'&&proj&&!proj.exists) msg='Forget '+p+'?\nThis removes its OpenCode project records and session history from opencode.db (backed up to ~/.ai-access-backups first).';
     else if(tool==='opencode') msg='Forget '+p+'?\nThis removes its OpenCode project registration from opencode.db. Session history is left in place.';
     else if(tool==='vscode') msg='Forget '+p+'?\nThis removes it from VS Code Workspace Trust (backed up to ~/.ai-access-backups first).'+(toolObj&&toolObj.running?'\n\nNote: VS Code is currently running and may overwrite state.vscdb on exit unless you quit it first.':'');
+    else if(tool==='cursor') msg='Forget '+p+'?\nThis removes it from Cursor Workspace Trust (backed up to ~/.ai-access-backups first).'+(toolObj&&toolObj.running?'\n\nNote: Cursor is currently running and may overwrite state.vscdb on exit unless you quit it first.':'');
+    else if(tool==='ollama') msg='Clear Ollama working_dir ('+p+') in db.sqlite? Backed up to ~/.ai-access-backups first.';
+    else if(tool==='gemini') msg='Remove '+p+' from ~/.gemini/trustedFolders.json? Backed up to ~/.ai-access-backups first.';
     else if(tool==='copilot'&&proj&&!proj.exists) msg='Forget '+p+'?\nThis removes any saved Copilot CLI trust entry and moves its session folder(s) from ~/.copilot/session-state into ~/.ai-access-backups.';
     else if(tool==='copilot') msg='Forget '+p+'?\nThis removes its saved trust entry from ~/.copilot/config.json. Session history is left in place.';
     if(confirm(msg)){await api('/api/forget',{tool,paths:[p]});load()} return;
@@ -6235,7 +8110,7 @@ def print_installs(state):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Folder trust, usage, version, privacy & install monitor for Claude, Grok, Antigravity, GPT/Codex, OpenCode, VS Code, and Copilot CLI")
+    ap = argparse.ArgumentParser(description="Folder trust, usage, version, privacy, settings sync & install monitor for Claude, Grok, Antigravity, Codex, OpenCode, VS Code, Copilot CLI, Ollama, oMLX, Gemini CLI, Cursor, and LM Studio")
     ap.add_argument("--list", action="store_true", help="print summary and exit")
     ap.add_argument("--usage", action="store_true", help="print usage/quota summary and exit")
     ap.add_argument("--versions", action="store_true", help="check CLI versions & updates and exit")
