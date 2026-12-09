@@ -869,6 +869,8 @@ def _install_pack(
     config_dir: str | None = None,
     config_exists: bool = False,
     running: bool = False,
+    config_paths: list[str] | None = None,
+    can_clean_config: bool = False,
 ) -> dict:
     return {
         "id": tool.id,
@@ -886,6 +888,8 @@ def _install_pack(
         "configDir": config_dir,
         "configExists": bool(config_exists),
         "running": bool(running),
+        "configPaths": list(config_paths or []),
+        "canCleanConfig": bool(can_clean_config),
     }
 
 
@@ -1022,6 +1026,9 @@ def _cli_install_plan(
     )
     if cli and uninst_note:
         note = uninst_note
+    cfg_fn = getattr(tool, "config_paths", None)
+    cfg_cands = cfg_fn() if callable(cfg_fn) else [config_dir]
+    existing_cfg = [str(p) for p in cfg_cands if p.exists() or p.is_symlink()]
     pack = _install_pack(
         tool,
         installed=bool(cli),
@@ -1035,8 +1042,10 @@ def _cli_install_plan(
         uninstall_paths=[str(p) for p in native_paths],
         note=note,
         config_dir=str(config_dir),
-        config_exists=config_dir.exists(),
+        config_exists=bool(existing_cfg),
         running=running,
+        config_paths=existing_cfg,
+        can_clean_config=(not cli) and bool(existing_cfg),
     )
     return pack, install_argv, uninst_argv, native_paths, native_roots
 
@@ -1064,6 +1073,221 @@ def _exec_cli_uninstall(tool, pack, uninst_argv, native_paths, native_roots) -> 
         lines.append("Preserved config & session history.")
         return _finish_install_action(tool, "uninstall", bool(removed), "\n".join(lines))
     raise RuntimeError(f"No uninstall action available for {tool.name}.")
+
+
+UNIFIED_PRESETS = {
+    "strict": {"approval": "strict", "sandbox": "on", "privacy": "max"},
+    "balanced": {"approval": "balanced", "sandbox": "on", "privacy": "max"},
+    "permissive": {"approval": "permissive", "sandbox": "on", "privacy": "max"},
+}
+
+
+def _normalize_policy(raw: dict | None) -> dict:
+    raw = raw if isinstance(raw, dict) else {}
+    approval = raw.get("approval", "balanced")
+    if approval not in ("strict", "balanced", "permissive"):
+        raise ValueError(f"invalid approval posture: {approval}")
+    sandbox = raw.get("sandbox", "on")
+    if sandbox not in ("on", "off"):
+        raise ValueError(f"invalid sandbox posture: {sandbox}")
+    privacy = raw.get("privacy", "max")
+    if privacy not in ("max", "default"):
+        raise ValueError(f"invalid privacy posture: {privacy}")
+    return {"approval": approval, "sandbox": sandbox, "privacy": privacy}
+
+
+def _unified_target_for(tool_id: str, policy: dict) -> dict:
+    a = policy["approval"]
+    sb = policy["sandbox"]
+    p = policy["privacy"]
+    if tool_id == "claude":
+        return {
+            "defaultMode": {"strict": "default", "balanced": "acceptEdits", "permissive": "dontAsk"}[a],
+            "disableTelemetry": (p == "max"),
+        }
+    if tool_id == "grok":
+        return {
+            "permission_mode": "always-approve" if a == "permissive" else "ask",
+            "yolo": False,
+        }
+    if tool_id == "antigravity":
+        return {
+            "toolPermission": "always-proceed" if a == "permissive" else "ask",
+            "enableTerminalSandbox": (sb == "on"),
+            "allowNonWorkspaceAccess": (sb != "on"),
+        }
+    if tool_id == "codex":
+        return {
+            "approval_policy": {"strict": "untrusted", "balanced": "on-request", "permissive": "on-failure"}[a],
+            "sandbox_mode": "workspace-write" if sb == "on" else "danger-full-access",
+            "analytics": (p != "max"),
+        }
+    if tool_id == "opencode":
+        return {
+            "permission": "allow" if a == "permissive" else "ask",
+            "share": "disabled" if p == "max" else "manual",
+        }
+    if tool_id == "vscode":
+        return {
+            "chat.permissions.default": "autopilot" if a == "permissive" else "default",
+            "chat.agent.sandbox.enabled": "on" if sb == "on" else "off",
+            "security.workspace.trust.enabled": (sb == "on"),
+            "telemetry.telemetryLevel": "off" if p == "max" else "all",
+        }
+    if tool_id == "copilot":
+        return {
+            "defaultMode": "interactive",
+            "defaultPermissionMode": {"strict": "manual", "balanced": "assisted", "permissive": "allow-all"}[a],
+        }
+    return {}
+
+
+_NON_PORTABLE_MARKERS = ("/users/", "c:\\users\\", "c:/users/", "/home/", "/volumes/", "\\\\")
+
+
+def _is_portable_rule(rule: str) -> bool:
+    if not isinstance(rule, str) or not rule.strip():
+        return False
+    low = rule.replace("/", "\\").lower()
+    low_fwd = rule.lower()
+    return not any(m in low or m in low_fwd for m in _NON_PORTABLE_MARKERS)
+
+
+def _select_sync_tools(monitor, scope: str = "active", tool_ids: list[str] | None = None):
+    if scope not in ("active", "installed", "all"):
+        raise ValueError(f"invalid sync scope: {scope}")
+    inst_map = {t.id: t.install_info() for t in monitor.tools}
+    wanted = set(tool_ids) if tool_ids else None
+    included_ids: set[str] = set()
+    for t in monitor.tools:
+        if wanted is not None and t.id not in wanted:
+            continue
+        info = inst_map[t.id]
+        if scope == "all":
+            included_ids.add(t.id)
+        elif scope == "installed" and info["installed"]:
+            included_ids.add(t.id)
+        elif scope == "active" and (info["installed"] or info["configExists"]):
+            included_ids.add(t.id)
+    return included_ids, inst_map
+
+
+def _tool_sync_diff(tool, policy: dict, included: bool, info: dict) -> dict:
+    st = tool.settings_info()
+    editable = bool(st.get("editable"))
+    installed = bool(info.get("installed"))
+    config_exists = bool(info.get("configExists"))
+    if not included:
+        return {
+            "id": tool.id,
+            "name": tool.name,
+            "installed": installed,
+            "configExists": config_exists,
+            "editable": editable,
+            "included": False,
+            "status": "skip",
+            "changes": [],
+            "reason": "excluded by scope filter",
+        }
+    if not editable or not getattr(tool, "set_setting", None):
+        return {
+            "id": tool.id,
+            "name": tool.name,
+            "installed": installed,
+            "configExists": config_exists,
+            "editable": False,
+            "included": True,
+            "status": "skip",
+            "changes": [],
+            "reason": "config is non-JSON/comments or read-only",
+        }
+    ctrls = {c["key"]: c for c in (st.get("controls") or [])}
+    targets = _unified_target_for(tool.id, policy)
+    changes = []
+    for k, target_val in targets.items():
+        if k not in ctrls:
+            continue
+        cur_val = ctrls[k].get("value")
+        if cur_val != target_val:
+            changes.append({"key": k, "from": cur_val, "to": target_val})
+    if tool.id == "copilot" and policy["privacy"] == "max":
+        pr = tool.privacy()
+        if pr.get("canDisableTelemetry"):
+            changes.append({"key": "telemetry", "from": "on", "to": False})
+    return {
+        "id": tool.id,
+        "name": tool.name,
+        "installed": installed,
+        "configExists": config_exists,
+        "editable": True,
+        "included": True,
+        "status": "change" if changes else "match",
+        "changes": changes,
+        "reason": None,
+    }
+
+
+def _archive_config_paths(tool, backups: Backups) -> dict:
+    info = tool.install_info()
+    if info["installed"]:
+        raise RuntimeError(f"Uninstall {tool.name} first before removing its config.")
+    cfg_fn = getattr(tool, "config_paths", None)
+    cands = [p for p in (cfg_fn() if callable(cfg_fn) else []) if p.exists() or p.is_symlink()]
+    if not cands:
+        return {
+            "tool": tool.id,
+            "action": "clean_config",
+            "ok": True,
+            "moved": [],
+            "output": "No config files found.",
+            "install": info,
+        }
+
+    home_res = tool.home.resolve()
+    allowed_roots = [home_res]
+    if sys.platform == "win32" and tool.home == Path.home():
+        for envk in ("APPDATA", "LOCALAPPDATA"):
+            val = os.environ.get(envk)
+            if val:
+                allowed_roots.append(Path(val).resolve())
+    backups_res = backups.root.resolve()
+
+    validated: list[Path] = []
+    seen_norm: set[Path] = set()
+    for p in cands:
+        try:
+            p_norm = p.parent.resolve() / p.name
+        except OSError as e:
+            raise PermissionError(f"Refusing to archive invalid path {p}: {e}") from e
+        if p_norm == backups_res or p_norm.is_relative_to(backups_res):
+            raise PermissionError(f"Refusing to archive backup directory: {p}")
+        if not any(p_norm != root and p_norm.is_relative_to(root) for root in allowed_roots):
+            raise PermissionError(f"Refusing to archive path outside home/appdata: {p}")
+        if p_norm not in seen_norm:
+            seen_norm.add(p_norm)
+            validated.append(p)
+
+    stamp = time.strftime("%Y%m%d-%H%M%S") + f"-{time.time_ns() % 10**6:06d}"
+    dest = backups.root / f"removed_config_{tool.id}.{stamp}"
+    dest.mkdir(parents=True, exist_ok=True)
+    moved: list[str] = []
+    for idx, p in enumerate(validated):
+        target = dest / p.name
+        if target.exists() or target.is_symlink():
+            target = dest / f"{idx}_{p.name}"
+        shutil.move(str(p), str(target))
+        moved.append(str(p))
+
+    lines = [f"Moved to backup: {m}" for m in moved] + [f"Backup: {dest}"]
+    return {
+        "tool": tool.id,
+        "action": "clean_config",
+        "ok": True,
+        "backupDir": str(dest),
+        "moved": moved,
+        "output": "\n".join(lines),
+        "install": tool.install_info(),
+    }
 
 
 # ---------- tools ----------
@@ -1467,6 +1691,9 @@ class ClaudeTool:
             items.append(rule)
         self.backups.write_json(f, data)
         return 1
+
+    def config_paths(self) -> list[Path]:
+        return [self.home / ".claude", self.claude_json]
 
     def _install_plan(self):
         return _cli_install_plan(
@@ -1918,13 +2145,16 @@ class GrokTool:
         self.backups.write_text(self.config_file, updated)
         return 1
 
+    def config_paths(self) -> list[Path]:
+        return [self.home / ".grok", self.home / ".grokbot"]
+
     def _install_plan(self):
         return _cli_install_plan(
             self,
             "grok",
             self.home / ".grok",
             proc_running(("grok", "Grok Bot")),
-            native_roots=((".local", "bin"), (".grok", "downloads")),
+            native_roots=((".local", "bin"), (".grok", "bin"), (".grok", "downloads")),
             can_auto_install=False,
             no_install_note="Install Grok CLI from xAI / Grok docs (private installer).",
         )
@@ -2263,19 +2493,73 @@ class AntigravityTool:
 
     def settings_info(self):
         data, err = load_json(self.settings_file)
-        shared, _ = load_json(self.shared_config)
         editable = err is None and (data is None or isinstance(data, dict))
-        model = data.get("model") if isinstance(data, dict) and isinstance(data.get("model"), str) else "default"
-        us = shared.get("userSettings") if isinstance(shared, dict) and isinstance(shared.get("userSettings"), dict) else {}
-        sb = "enabled" if us.get("sandboxEnabledAtV2Migration") else "default"
+        cfg = data if isinstance(data, dict) else {}
+        tool_perm = cfg.get("toolPermission") if isinstance(cfg.get("toolPermission"), str) else "ask"
+        sb_on = cfg.get("enableTerminalSandbox") is not False
+        non_ws = bool(cfg.get("allowNonWorkspaceAccess", False))
+        controls = [
+            {
+                "key": "toolPermission",
+                "label": "Tool permission",
+                "type": "select",
+                "value": tool_perm,
+                "options": ["ask", "always-proceed"],
+                "warn": ["always-proceed"],
+            },
+            {
+                "key": "enableTerminalSandbox",
+                "label": "Terminal sandbox",
+                "type": "bool",
+                "value": sb_on,
+                "warn": [False],
+            },
+            {
+                "key": "allowNonWorkspaceAccess",
+                "label": "Allow non-workspace access",
+                "type": "bool",
+                "value": non_ws,
+                "warn": [True],
+            },
+        ]
         return _settings_pack(
-            model,
-            sb,
+            tool_perm,
+            "sandbox on" if sb_on else "sandbox off",
             editable=editable,
-            controls=[],
+            controls=controls if editable else [],
             add_rule_kinds=ANTIGRAVITY_KINDS if editable else [],
             rule_placeholder="e.g. Bash(git status)",
         )
+
+    def set_setting(self, key: str, value):
+        if self.settings_file.is_file():
+            data, err = load_json(self.settings_file)
+            if err or not isinstance(data, dict):
+                raise ValueError(f"cannot parse {self.settings_file}: {err}")
+        else:
+            data = {}
+        if key == "toolPermission":
+            if value not in ("ask", "always-proceed"):
+                raise ValueError(f"invalid toolPermission: {value}")
+            if value == "ask":
+                data.pop("toolPermission", None)
+            else:
+                data["toolPermission"] = value
+        elif key == "enableTerminalSandbox":
+            if not isinstance(value, bool):
+                raise ValueError("enableTerminalSandbox must be boolean")
+            data["enableTerminalSandbox"] = value
+        elif key == "allowNonWorkspaceAccess":
+            if not isinstance(value, bool):
+                raise ValueError("allowNonWorkspaceAccess must be boolean")
+            if value:
+                data["allowNonWorkspaceAccess"] = True
+            else:
+                data.pop("allowNonWorkspaceAccess", None)
+        else:
+            raise ValueError(f"unknown Antigravity setting: {key}")
+        self.backups.write_json(self.settings_file, data, 0o600)
+        return 1
 
     def add_rule(self, kind: str, rule: str):
         if kind not in ANTIGRAVITY_KINDS:
@@ -2299,6 +2583,9 @@ class AntigravityTool:
             items.append(rule)
         self.backups.write_json(self.settings_file, data, 0o600)
         return 1
+
+    def config_paths(self) -> list[Path]:
+        return [self.home / ".gemini" / "antigravity-cli"]
 
     def _install_plan(self):
         return _cli_install_plan(
@@ -2577,6 +2864,9 @@ class CodexTool:
             raise ValueError(f"unknown Codex setting: {key}")
         self.backups.write_text(self.config_file, updated)
         return 1
+
+    def config_paths(self) -> list[Path]:
+        return [self.home / ".codex"]
 
     def _install_plan(self):
         return _cli_install_plan(
@@ -3137,6 +3427,13 @@ class OpenCodeTool:
         self.backups.write_json(self.config_json, data)
         return 1
 
+    def config_paths(self) -> list[Path]:
+        paths = [self.home / ".config" / "opencode"]
+        dbp = self.db_file.parent
+        if dbp.name.lower() == "opencode" and dbp != paths[0]:
+            paths.append(dbp)
+        return paths
+
     def _install_plan(self):
         return _cli_install_plan(
             self,
@@ -3691,6 +3988,9 @@ class VSCodeTool:
         self.backups.write_json(self.agent_host_cfg, data)
         return 1
 
+    def config_paths(self) -> list[Path]:
+        return [self.user_dir, self.home / ".vscode-shared"]
+
     def _install_plan(self):
         pm = _detect_pkg_managers(self.home)
         app_path = None
@@ -3759,6 +4059,7 @@ class VSCodeTool:
                 method = "app"
                 note = "Remove VS Code via your OS package manager."
 
+        existing_cfg = [str(p) for p in self.config_paths() if p.exists() or p.is_symlink()]
         pack = _install_pack(
             self,
             installed=installed,
@@ -3772,8 +4073,10 @@ class VSCodeTool:
             uninstall_paths=[],
             note=note,
             config_dir=str(self.user_dir),
-            config_exists=self.user_dir.exists() or self.shared_db.exists(),
+            config_exists=bool(existing_cfg),
             running=running,
+            config_paths=existing_cfg,
+            can_clean_config=(not installed) and bool(existing_cfg),
         )
         return pack, install_argv, uninst_argv
 
@@ -4381,8 +4684,11 @@ class CopilotTool:
         self.backups.write_json(self.settings_file, data)
         return 1
 
+    def config_paths(self) -> list[Path]:
+        return [self.root]
+
     def _install_plan(self):
-        return _cli_install_plan(
+        plan = _cli_install_plan(
             self,
             "copilot",
             self.root,
@@ -4393,6 +4699,16 @@ class CopilotTool:
             native_roots=((".local", "bin"), (".copilot", "bin")),
             install_order=("winget", "npm") if sys.platform == "win32" else ("brew-cask", "npm"),
         )
+        pack = plan[0]
+        cli = pack.get("cliPath")
+        if cli:
+            lc = cli.replace("\\", "/").lower()
+            if "/microsoft vs code/" in lc and "copilot-shim" in lc:
+                pack["method"] = "vscode-shim"
+                pack["canUninstall"] = False
+                pack["uninstallCmd"] = None
+                pack["note"] = "Bundled with VS Code (copilot-shim) — uninstall via VS Code, or install standalone Copilot CLI."
+        return plan
 
     def install_info(self):
         return self._install_plan()[0]
@@ -4523,6 +4839,196 @@ class Monitor:
         finally:
             lk.release()
 
+    def clean_config(self, tool_id):
+        tool = self._tool(tool_id)
+        lk = self.update_locks[tool.id]
+        if not lk.acquire(blocking=False):
+            raise RuntimeError(f"Another operation is already in progress for {tool.name}")
+        try:
+            with self.lock:
+                return _archive_config_paths(tool, self.backups)
+        finally:
+            lk.release()
+
+    def sync_preview(self, policy: dict | None = None, scope: str = "active", tool_ids: list[str] | None = None) -> dict:
+        pol = _normalize_policy(policy)
+        included_ids, inst_map = _select_sync_tools(self, scope, tool_ids)
+        rows = [_tool_sync_diff(t, pol, t.id in included_ids, inst_map[t.id]) for t in self.tools]
+        total = sum(len(r["changes"]) for r in rows)
+        return {"policy": pol, "scope": scope, "tools": rows, "totalChanges": total}
+
+    def apply_unified_policy(self, policy: dict | None = None, scope: str = "active", tool_ids: list[str] | None = None) -> dict:
+        pol = _normalize_policy(policy)
+        with self.lock:
+            included_ids, inst_map = _select_sync_tools(self, scope, tool_ids)
+            applied = []
+            skipped = []
+            errors = []
+            for t in self.tools:
+                diff = _tool_sync_diff(t, pol, t.id in included_ids, inst_map[t.id])
+                if diff["status"] == "skip":
+                    skipped.append({"id": t.id, "name": t.name, "reason": diff["reason"]})
+                    continue
+                if not diff["changes"]:
+                    continue
+                cnt = 0
+                for ch in diff["changes"]:
+                    try:
+                        if t.id == "copilot" and ch["key"] == "telemetry":
+                            t.disable_telemetry()
+                        else:
+                            t.set_setting(ch["key"], ch["to"])
+                        cnt += 1
+                    except Exception as e:
+                        errors.append(f"{t.name}.{ch['key']}: {e}")
+                if cnt:
+                    applied.append({"id": t.id, "name": t.name, "count": cnt, "changes": diff["changes"]})
+            return {
+                "ok": not errors,
+                "policy": pol,
+                "scope": scope,
+                "applied": applied,
+                "skipped": skipped,
+                "errors": errors,
+                "backup": str(self.backups.root),
+            }
+
+    def export_profile(self) -> dict:
+        with self.lock:
+            harnesses = {}
+            for t in self.tools:
+                inst = t.install_info()
+                st = t.settings_info()
+                settings_map = {c["key"]: c["value"] for c in (st.get("controls") or [])}
+                rules_map = {}
+                scan_data = t.scan()
+                allowed_kinds = set(st.get("addRuleKinds") or []) - {"additionalDirectories"}
+                for g in scan_data.get("globals") or []:
+                    for kind, items in (g.get("rules") or {}).items():
+                        if kind not in allowed_kinds:
+                            continue
+                        for r in items:
+                            text = r.get("text") if isinstance(r, dict) else r
+                            editable = bool(r.get("editable")) if isinstance(r, dict) else True
+                            if editable and _is_portable_rule(text):
+                                bucket = rules_map.setdefault(kind, [])
+                                if text not in bucket:
+                                    bucket.append(text)
+                harnesses[t.id] = {
+                    "installed": bool(inst.get("installed")),
+                    "settings": settings_map,
+                    "rules": rules_map,
+                }
+            return {
+                "schemaVersion": 1,
+                "app": "AI Access Monitor",
+                "exportedAt": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "sourcePlatform": sys.platform,
+                "harnesses": harnesses,
+            }
+
+    def _plan_import(self, profile: dict, scope: str = "active"):
+        if not isinstance(profile, dict) or profile.get("schemaVersion") != 1:
+            raise ValueError("Unsupported profile format (expected schemaVersion: 1).")
+        harnesses = profile.get("harnesses")
+        if not isinstance(harnesses, dict):
+            raise ValueError("Profile is missing harnesses object.")
+        included_ids, inst_map = _select_sync_tools(self, scope, None)
+        plan = []
+        missing_harnesses = []
+        for t in self.tools:
+            entry = harnesses.get(t.id)
+            if not isinstance(entry, dict):
+                continue
+            if entry.get("installed") and not inst_map[t.id]["installed"]:
+                missing_harnesses.append({"id": t.id, "name": t.name})
+            if t.id not in included_ids:
+                continue
+            st = t.settings_info()
+            if not st.get("editable"):
+                continue
+            ctrls = {c["key"]: c for c in (st.get("controls") or [])}
+            setting_changes = []
+            for k, val in (entry.get("settings") or {}).items():
+                if k in ctrls and ctrls[k].get("value") != val:
+                    setting_changes.append({"key": k, "from": ctrls[k].get("value"), "to": val})
+
+            allowed_kinds = set(st.get("addRuleKinds") or []) - {"additionalDirectories"}
+            existing_rules: dict[str, set[str]] = {}
+            if allowed_kinds and getattr(t, "add_rule", None):
+                scan_data = t.scan()
+                for g in scan_data.get("globals") or []:
+                    for kind, items in (g.get("rules") or {}).items():
+                        for r in items:
+                            txt = r.get("text") if isinstance(r, dict) else r
+                            if isinstance(txt, str):
+                                existing_rules.setdefault(kind, set()).add(txt)
+            rule_additions = []
+            for kind, items in (entry.get("rules") or {}).items():
+                if kind not in allowed_kinds or not isinstance(items, list):
+                    continue
+                for rule in items:
+                    if isinstance(rule, str) and _is_portable_rule(rule) and rule not in existing_rules.get(kind, set()):
+                        rule_additions.append({"kind": kind, "rule": rule})
+            if setting_changes or rule_additions:
+                plan.append({
+                    "id": t.id,
+                    "name": t.name,
+                    "tool": t,
+                    "settingChanges": setting_changes,
+                    "ruleAdditions": rule_additions,
+                })
+        return plan, missing_harnesses
+
+    def import_profile(self, profile: dict, dry_run: bool = False, scope: str = "active") -> dict:
+        with self.lock:
+            plan, missing_harnesses = self._plan_import(profile, scope)
+            tools_out = [
+                {
+                    "id": p["id"],
+                    "name": p["name"],
+                    "settingChanges": p["settingChanges"],
+                    "ruleAdditions": p["ruleAdditions"],
+                }
+                for p in plan
+            ]
+            total_changes = sum(len(p["settingChanges"]) + len(p["ruleAdditions"]) for p in plan)
+            if dry_run:
+                return {
+                    "ok": True,
+                    "dryRun": True,
+                    "scope": scope,
+                    "totalChanges": total_changes,
+                    "tools": tools_out,
+                    "missingHarnesses": missing_harnesses,
+                }
+            applied_count = 0
+            errors = []
+            for p in plan:
+                t = p["tool"]
+                for ch in p["settingChanges"]:
+                    try:
+                        t.set_setting(ch["key"], ch["to"])
+                        applied_count += 1
+                    except Exception as e:
+                        errors.append(f"{t.name}.{ch['key']}: {e}")
+                for ra in p["ruleAdditions"]:
+                    try:
+                        t.add_rule(ra["kind"], ra["rule"])
+                        applied_count += 1
+                    except Exception as e:
+                        errors.append(f"{t.name}.add_rule({ra['kind']}): {e}")
+            return {
+                "ok": not errors,
+                "dryRun": False,
+                "scope": scope,
+                "appliedCount": applied_count,
+                "tools": tools_out,
+                "missingHarnesses": missing_harnesses,
+                "errors": errors,
+                "backup": str(self.backups.root),
+            }
+
     def _tool(self, tool_id):
         if tool_id not in self.by_id:
             raise KeyError(tool_id)
@@ -4651,6 +5157,11 @@ details.notices ul{margin:6px 0 2px 18px;padding:0;color:var(--mut);font-size:12
 .hmeta-row{display:flex;gap:8px;align-items:baseline}.hmeta-k{width:76px;flex:none;color:var(--mut)}.hmeta-v{flex:1;word-break:break-all}
 .hout{margin:4px 0 0;padding:7px 9px;border-radius:7px;background:var(--bg);border:1px solid var(--line);font:11px/1.4 ui-monospace,Menlo,monospace;white-space:pre-wrap;word-break:break-word;max-height:130px;overflow:auto}
 .hinfo{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:8px 12px;font-size:12px;color:var(--mut);margin:8px 0}
+.sync-box{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px 16px;margin:8px 0 14px;display:flex;flex-direction:column;gap:10px}
+.sync-hd{display:flex;justify-content:space-between;align-items:flex-start;gap:10px;flex-wrap:wrap}
+.sync-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:8px}
+.sync-chips{display:flex;flex-wrap:wrap;gap:6px}
+.sync-diff{font-size:12px;padding:6px 10px;border-radius:8px;background:var(--bg);border:1px solid var(--line);white-space:pre-wrap}
 </style></head><body><main>
 <div class="top">
  <div>
@@ -4688,7 +5199,7 @@ details.notices ul{margin:6px 0 2px 18px;padding:0;color:var(--mut);font-size:12
 <div id="view-harnesses" class="hide"></div>
 </main><script>
 const T=new URLSearchParams(location.search).get('token');
-let S=null, U=null, V=null, I=null, F='all', TOOL='all', TAB='overview', STOOL='all', SQ='', HIDE_UNINST=false, open=new Set(), UPD={}, HACT={};
+let S=null, U=null, V=null, I=null, F='all', TOOL='all', TAB='overview', STOOL='all', SQ='', HIDE_UNINST=false, open=new Set(), UPD={}, HACT={}, SYNC_POL={approval:'balanced',sandbox:'on',privacy:'max'}, SYNC_SCOPE='active', SYNC_PREV=null, SYNC_MSG=null, SYNC_BUSY=false;
 const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const enc=s=>encodeURIComponent(s);
 async function api(u,b){const r=await fetch(u,{method:b?'POST':'GET',headers:{'X-Token':T,'Content-Type':'application/json'},body:b?JSON.stringify(b):undefined});const j=await r.json();if(!r.ok)throw new Error(j.error||r.status);return j}
@@ -4871,7 +5382,71 @@ function renderSettings(){
     </div>`;
   }).join('');
 
+  const syncCard=(()=>{
+    const a=SYNC_POL.approval, sb=SYNC_POL.sandbox, p=SYNC_POL.privacy;
+    const isPres=k=>(k==='strict'&&a==='strict'&&sb==='on'&&p==='max')||(k==='balanced'&&a==='balanced'&&sb==='on'&&p==='max')||(k==='permissive'&&a==='permissive'&&sb==='on'&&p==='max');
+    const prevTools=(SYNC_PREV&&SYNC_PREV.tools)||[];
+    const tot=SYNC_PREV?SYNC_PREV.totalChanges:0;
+    const chips=prevTools.length?prevTools.map(r=>{
+      if(r.status==='change'){
+        const d=r.changes.map(c=>`${c.key}: ${c.from} → ${c.to}`).join(', ');
+        return `<span class="tag t-wide" title="${esc(d)}">${esc(r.name)}: ${r.changes.length} change${r.changes.length>1?'s':''}</span>`;
+      }
+      if(r.status==='match') return `<span class="tag t-ok">${esc(r.name)}: ✓ in sync</span>`;
+      return `<span class="tag t-no" title="${esc(r.reason||'')}">${esc(r.name)}: skipped</span>`;
+    }).join(''):'<span class="mut" style="font-size:12px">Loading sync preview…</span>';
+    const diffLines=prevTools.filter(r=>r.changes&&r.changes.length).map(r=>`<b>${esc(r.name)}:</b> `+r.changes.map(c=>`${esc(c.key)} (${esc(c.from)} → ${esc(c.to)})`).join(', ')).join('\n');
+    const msgHtml=SYNC_MSG?`<div class="${SYNC_MSG.ok===false?'t-miss':'t-ok'}" style="font-size:12px;white-space:pre-wrap">${esc(SYNC_MSG.text)}</div>`:'';
+    return `<div class="sync-box">
+      <div class="sync-hd">
+        <div>
+          <b style="font-size:15px">One-Touch Sync Across Harnesses</b>
+          <div class="mut" style="font-size:12px">Translate one unified security posture to all harnesses, or export/import a secret-free profile between machines.</div>
+        </div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap">
+          <button class="sm" id="exportProfile">Export profile (.json)</button>
+          <button class="sm" id="importProfile">Import profile (.json)</button>
+          <input type="file" id="importFile" accept=".json,application/json" style="display:none">
+        </div>
+      </div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
+        <span class="mut" style="font-size:12px">Presets:</span>
+        <button class="sm ${isPres('strict')?'on':''}" data-preset="strict">Strict / Safe</button>
+        <button class="sm ${isPres('balanced')?'on':''}" data-preset="balanced">Balanced</button>
+        <button class="sm ${isPres('permissive')?'on':''}" data-preset="permissive">Permissive</button>
+        <button class="sm pri" id="privacyLockAll">Privacy Lock All</button>
+      </div>
+      <div class="sync-grid">
+        <div class="sctrl"><label>Approval posture</label><select data-sync="approval">
+          <option value="strict" ${a==='strict'?'selected':''}>Strict (always ask)</option>
+          <option value="balanced" ${a==='balanced'?'selected':''}>Balanced (ask risky)</option>
+          <option value="permissive" ${a==='permissive'?'selected':''}>Permissive (auto-approve)</option>
+        </select></div>
+        <div class="sctrl"><label>Sandbox &amp; Trust</label><select data-sync="sandbox">
+          <option value="on" ${sb==='on'?'selected':''}>On (sandboxed)</option>
+          <option value="off" ${sb==='off'?'selected':''}>Off (unrestricted)</option>
+        </select></div>
+        <div class="sctrl"><label>Telemetry &amp; Sharing</label><select data-sync="privacy">
+          <option value="max" ${p==='max'?'selected':''}>Max privacy (telemetry off)</option>
+          <option value="default" ${p==='default'?'selected':''}>Default (provider default)</option>
+        </select></div>
+        <div class="sctrl"><label>Apply to</label><select data-sync="scope">
+          <option value="active" ${SYNC_SCOPE==='active'?'selected':''}>Installed &amp; configured</option>
+          <option value="installed" ${SYNC_SCOPE==='installed'?'selected':''}>Installed only</option>
+          <option value="all" ${SYNC_SCOPE==='all'?'selected':''}>All 7 harnesses</option>
+        </select></div>
+      </div>
+      <div class="sync-chips">${chips}</div>
+      ${diffLines?`<div class="sync-diff">${diffLines}</div>`:''}
+      <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+        <button class="pri" id="applySync" ${(!tot||SYNC_BUSY)?'disabled':''}>${SYNC_BUSY?'Syncing…':(tot?`Sync all harnesses (${tot} change${tot>1?'s':''})`:'All in sync')}</button>
+        ${msgHtml}
+      </div>
+    </div>`;
+  })();
+
   el.innerHTML=`
+    ${syncCard}
     <div class="sec"><b>All harnesses · centralized permissions summary</b><span class="mut">Click a row to filter</span></div>
     <div class="stbl-wrap"><table class="stbl">
       <thead><tr><th>Harness</th><th>Mode</th><th>Sandbox</th><th>Data / Privacy</th><th>Allow</th><th>Ask / Deny</th><th>Trusted</th><th>Primary Config</th></tr></thead>
@@ -4981,7 +5556,7 @@ function renderHarnesses(){
   const availN=(V&&V.tools?V.tools:[]).filter(v=>v.updateAvailable&&v.canUpdate).length;
   const plat=I.platform==='darwin'?'macOS':(I.platform==='win32'?'Windows':I.platform);
   const pms=Object.entries(I.pkgManagers||{}).filter(([,ok])=>ok).map(([k])=>k).join(', ')||'none';
-  const mLabel=m=>({npm:'npm','brew-cask':'brew cask',brew:'brew',winget:'winget',native:'native',app:'app',other:'binary',none:'not installed'}[m]||m);
+  const mLabel=m=>({npm:'npm','brew-cask':'brew cask',brew:'brew',winget:'winget',native:'native',app:'app','vscode-shim':'VS Code shim',other:'binary',none:'not installed'}[m]||m);
 
   const cards=tools.map(h=>{
     const v=(V&&V.tools?V.tools.find(x=>x.id===h.id):null)||{};
@@ -4991,20 +5566,23 @@ function renderHarnesses(){
     let badgeTxt=h.installed?'Installed':'Not installed', badgeCls=h.installed?'t-ok':'t-no';
     if(h.installed&&v.updateAvailable){badgeTxt='Update available';badgeCls='t-wide';}
     const verTxt=v.installed?(v.updateAvailable&&v.latest?`v${v.installed} → v${v.latest}`:`v${v.installed}`):(h.installed?'installed':'—');
-    const pathTxt=h.cliPath?(h.resolvedPath&&h.resolvedPath!==h.cliPath?`${h.cliPath} → ${h.resolvedPath}`:h.cliPath):'Not found in PATH';
+    const sameRes=h.cliPath&&h.resolvedPath&&(I.platform==='win32'?h.resolvedPath.toLowerCase()===h.cliPath.toLowerCase():h.resolvedPath===h.cliPath);
+    const pathTxt=h.cliPath?(h.resolvedPath&&!sameRes?`${h.cliPath} → ${h.resolvedPath}`:h.cliPath):'Not found in PATH';
     const cmdTxt=h.installed?(h.uninstallCmd||''):(h.installCmd||'');
     const outObj=act.msg?act:(uact.msg?uact:null);
     const outHtml=outObj?`<pre class="hout ${outObj.ok===false?'t-miss':''}">${esc(outObj.msg)}</pre>`:'';
     const updBtn=(h.installed&&v.canUpdate)?`<button class="sm ${v.updateAvailable?'pri':''}" data-upd="${h.id}" ${opBusy?'disabled':''}>${uact.busy?'Updating…':(v.updateAvailable&&v.latest?`Update to ${v.latest}`:'Update')}</button>`:'';
     const instBtn=!h.installed?`<button class="sm pri" data-inst="${h.id}" ${(!h.canInstall||opBusy)?'disabled':''}>${act.busy?'Installing…':'Install'}</button>`:'';
+    const cleanBtn=(!h.installed&&h.canCleanConfig)?`<button class="sm danger" data-cleancfg="${h.id}" ${opBusy?'disabled':''}>${act.busy?'Removing…':'Remove config'}</button>`:'';
     const uninstBtn=h.installed?`<button class="sm danger" data-uninst="${h.id}" ${(!h.canUninstall||opBusy)?'disabled':''}>${act.busy?'Removing…':'Uninstall'}</button>`:'';
+    const methPill=h.method&&h.method!=='none'?`<span class="tag t-no">${esc(mLabel(h.method))}</span>`:'';
 
     return `<div class="hcard">
       <div>
         <div class="ucard-hd">
           <div><b style="font-size:15px">${esc(h.name)}</b> ${h.running?'<span class="tag t-ok">running</span>':''}</div>
           <div style="display:flex;gap:5px;flex-wrap:wrap;justify-content:flex-end">
-            <span class="tag t-no">${esc(mLabel(h.method))}</span>
+            ${methPill}
             <span class="tag ${badgeCls}">${esc(badgeTxt)}</span>
           </div>
         </div>
@@ -5018,8 +5596,8 @@ function renderHarnesses(){
         ${outHtml}
       </div>
       <div class="ucard-ft">
-        <div class="ucard-act">${instBtn}${updBtn}${uninstBtn}</div>
-        <span class="mut" style="font-size:11px">${h.installed?'Config preserved on uninstall':''}</span>
+        <div class="ucard-act">${instBtn}${cleanBtn}${updBtn}${uninstBtn}</div>
+        <span class="mut" style="font-size:11px">${h.installed?'Config preserved on uninstall':(h.canCleanConfig?'Moves config to ~/.ai-access-backups':'')}</span>
       </div>
     </div>`;
   }).join('');
@@ -5060,6 +5638,90 @@ async function runInstall(toolId){
   renderHarnesses();
   load();loadInstalls();loadVersions();loadUsage();
 }
+async function runCleanConfig(toolId){
+  const h=I&&I.tools?I.tools.find(x=>x.id===toolId):null;
+  if(!h||!h.canCleanConfig) return;
+  const runWarn=h.running?`\n\nWarning: ${h.name} appears to be running and may recreate files if left open.`:'';
+  const paths=(h.configPaths&&h.configPaths.length?h.configPaths:[h.configDir]).filter(Boolean).join('\n');
+  if(!confirm(`Remove leftover config for ${h.name}?\n\nWill move to ~/.ai-access-backups/ (recoverable):\n${paths}${runWarn}`)) return;
+  HACT[toolId]={busy:true,msg:''};
+  renderHarnesses();
+  try{
+    const res=await api('/api/clean_config',{tool:toolId});
+    HACT[toolId]={busy:false,ok:!!res.ok,msg:res.output||'Config archived.'};
+    if(res.install&&I&&I.tools) I.tools=I.tools.map(x=>x.id===toolId?res.install:x);
+  }catch(e){
+    HACT[toolId]={busy:false,ok:false,msg:e.message};
+  }
+  renderHarnesses();
+  load();loadInstalls();loadUsage();loadSyncPreview();
+}
+async function loadSyncPreview(){
+  try{
+    SYNC_PREV=await api('/api/sync_preview',{policy:SYNC_POL,scope:SYNC_SCOPE});
+    renderSettings();
+  }catch(e){
+    SYNC_MSG={ok:false,text:'Preview error: '+e.message};
+    renderSettings();
+  }
+}
+async function runSyncApply(overridePol){
+  const pol=overridePol||SYNC_POL;
+  let prev=SYNC_PREV;
+  if(overridePol){
+    prev=await api('/api/sync_preview',{policy:pol,scope:SYNC_SCOPE});
+    SYNC_PREV=prev;
+  }
+  const chgTools=(prev&&prev.tools?prev.tools:[]).filter(r=>r.changes&&r.changes.length);
+  if(!chgTools.length){SYNC_MSG={ok:true,text:'All selected harnesses already match.'};return renderSettings();}
+  const summary=chgTools.map(r=>`${r.name}: `+r.changes.map(c=>`${c.key}=${c.to}`).join(', ')).join('\n');
+  if(!confirm(`Apply unified settings to ${chgTools.length} harness(es)?\n\n${summary}\n\nAll edited configs are backed up to ~/.ai-access-backups first.`)) return;
+  SYNC_BUSY=true;SYNC_MSG=null;renderSettings();
+  try{
+    const res=await api('/api/sync_apply',{policy:pol,scope:SYNC_SCOPE});
+    const tot=(res.applied||[]).reduce((a,x)=>a+x.count,0);
+    const errTxt=(res.errors&&res.errors.length)?('\nErrors: '+res.errors.join('; ')):'';
+    SYNC_MSG={ok:!!res.ok,text:`Synced ${tot} setting(s) across ${res.applied.length} harness(es). Backups: ${res.backup}${errTxt}`};
+  }catch(e){
+    SYNC_MSG={ok:false,text:e.message};
+  }finally{SYNC_BUSY=false;}
+  load();loadSyncPreview();
+}
+async function exportProfile(){
+  try{
+    const prof=await api('/api/profile/export');
+    const blob=new Blob([JSON.stringify(prof,null,2)],{type:'application/json'});
+    const url=URL.createObjectURL(blob);
+    const a=document.createElement('a');
+    a.href=url;a.download='ai-access-profile.json';
+    document.body.appendChild(a);a.click();a.remove();
+    setTimeout(()=>URL.revokeObjectURL(url),1000);
+    SYNC_MSG={ok:true,text:'Exported ai-access-profile.json (secret-free settings & portable rules).'};
+    renderSettings();
+  }catch(e){alert('Export failed: '+e.message);}
+}
+async function handleImportFile(file){
+  if(!file) return;
+  try{
+    const prof=JSON.parse(await file.text());
+    const prev=await api('/api/profile/import',{profile:prof,dryRun:true,scope:SYNC_SCOPE});
+    const miss=(prev.missingHarnesses||[]).map(x=>x.name);
+    if(!prev.totalChanges){
+      alert('No setting or rule changes needed from this profile.'+(miss.length?`\n\nInstalled on source machine but missing here: ${miss.join(', ')}`:''));
+      return;
+    }
+    const lines=prev.tools.map(t=>{
+      const s=t.settingChanges.map(c=>`${c.key}: ${c.from} → ${c.to}`);
+      const r=t.ruleAdditions.map(a=>`+${a.kind}: ${a.rule}`);
+      return `${t.name}: ${[...s,...r].join(', ')}`;
+    }).join('\n');
+    const missNote=miss.length?`\n\nNot installed here (check Harness Manager): ${miss.join(', ')}`:'';
+    if(!confirm(`Import profile (${prev.totalChanges} change(s))?\n\n${lines}${missNote}\n\nAll edited configs are backed up to ~/.ai-access-backups first.`)) return;
+    const res=await api('/api/profile/import',{profile:prof,dryRun:false,scope:SYNC_SCOPE});
+    SYNC_MSG={ok:!!res.ok,text:`Imported ${res.appliedCount} change(s). Backups: ${res.backup}`+(res.errors&&res.errors.length?'\nErrors: '+res.errors.join('; '):'')};
+    load();loadSyncPreview();
+  }catch(e){alert('Import failed: '+e.message);}
+}
 async function runUninstall(toolId){
   const h=I&&I.tools?I.tools.find(x=>x.id===toolId):null;
   if(!h||!h.canUninstall) return;
@@ -5081,6 +5743,90 @@ async function runUninstall(toolId){
   }
   renderHarnesses();
   load();loadInstalls();loadVersions();loadUsage();
+}
+async function runCleanConfig(toolId){
+  const h=I&&I.tools?I.tools.find(x=>x.id===toolId):null;
+  if(!h||!h.canCleanConfig) return;
+  const runWarn=h.running?`\n\nWarning: ${h.name} appears to be running and may recreate files if left open.`:'';
+  const paths=(h.configPaths&&h.configPaths.length?h.configPaths:[h.configDir]).filter(Boolean).join('\n');
+  if(!confirm(`Remove leftover config for ${h.name}?\n\nWill move to ~/.ai-access-backups/ (recoverable):\n${paths}${runWarn}`)) return;
+  HACT[toolId]={busy:true,msg:''};
+  renderHarnesses();
+  try{
+    const res=await api('/api/clean_config',{tool:toolId});
+    HACT[toolId]={busy:false,ok:!!res.ok,msg:res.output||'Config archived.'};
+    if(res.install&&I&&I.tools) I.tools=I.tools.map(x=>x.id===toolId?res.install:x);
+  }catch(e){
+    HACT[toolId]={busy:false,ok:false,msg:e.message};
+  }
+  renderHarnesses();
+  load();loadInstalls();loadUsage();loadSyncPreview();
+}
+async function loadSyncPreview(){
+  try{
+    SYNC_PREV=await api('/api/sync_preview',{policy:SYNC_POL,scope:SYNC_SCOPE});
+    renderSettings();
+  }catch(e){
+    SYNC_MSG={ok:false,text:'Preview error: '+e.message};
+    renderSettings();
+  }
+}
+async function runSyncApply(overridePol){
+  const pol=overridePol||SYNC_POL;
+  let prev=SYNC_PREV;
+  if(overridePol){
+    prev=await api('/api/sync_preview',{policy:pol,scope:SYNC_SCOPE});
+    SYNC_PREV=prev;
+  }
+  const chgTools=(prev&&prev.tools?prev.tools:[]).filter(r=>r.changes&&r.changes.length);
+  if(!chgTools.length){SYNC_MSG={ok:true,text:'All selected harnesses already match.'};return renderSettings();}
+  const summary=chgTools.map(r=>`${r.name}: `+r.changes.map(c=>`${c.key}=${c.to}`).join(', ')).join('\n');
+  if(!confirm(`Apply unified settings to ${chgTools.length} harness(es)?\n\n${summary}\n\nAll edited configs are backed up to ~/.ai-access-backups first.`)) return;
+  SYNC_BUSY=true;SYNC_MSG=null;renderSettings();
+  try{
+    const res=await api('/api/sync_apply',{policy:pol,scope:SYNC_SCOPE});
+    const tot=(res.applied||[]).reduce((a,x)=>a+x.count,0);
+    const errTxt=(res.errors&&res.errors.length)?('\nErrors: '+res.errors.join('; ')):'';
+    SYNC_MSG={ok:!!res.ok,text:`Synced ${tot} setting(s) across ${res.applied.length} harness(es). Backups: ${res.backup}${errTxt}`};
+  }catch(e){
+    SYNC_MSG={ok:false,text:e.message};
+  }finally{SYNC_BUSY=false;}
+  load();loadSyncPreview();
+}
+async function exportProfile(){
+  try{
+    const prof=await api('/api/profile/export');
+    const blob=new Blob([JSON.stringify(prof,null,2)],{type:'application/json'});
+    const url=URL.createObjectURL(blob);
+    const a=document.createElement('a');
+    a.href=url;a.download='ai-access-profile.json';
+    document.body.appendChild(a);a.click();a.remove();
+    setTimeout(()=>URL.revokeObjectURL(url),1000);
+    SYNC_MSG={ok:true,text:'Exported ai-access-profile.json (secret-free settings & portable rules).'};
+    renderSettings();
+  }catch(e){alert('Export failed: '+e.message);}
+}
+async function handleImportFile(file){
+  if(!file) return;
+  try{
+    const prof=JSON.parse(await file.text());
+    const prev=await api('/api/profile/import',{profile:prof,dryRun:true,scope:SYNC_SCOPE});
+    const miss=(prev.missingHarnesses||[]).map(x=>x.name);
+    if(!prev.totalChanges){
+      alert('No setting or rule changes needed from this profile.'+(miss.length?`\n\nInstalled on source machine but missing here: ${miss.join(', ')}`:''));
+      return;
+    }
+    const lines=prev.tools.map(t=>{
+      const s=t.settingChanges.map(c=>`${c.key}: ${c.from} → ${c.to}`);
+      const r=t.ruleAdditions.map(a=>`+${a.kind}: ${a.rule}`);
+      return `${t.name}: ${[...s,...r].join(', ')}`;
+    }).join('\n');
+    const missNote=miss.length?`\n\nNot installed here (check Harness Manager): ${miss.join(', ')}`:'';
+    if(!confirm(`Import profile (${prev.totalChanges} change(s))?\n\n${lines}${missNote}\n\nAll edited configs are backed up to ~/.ai-access-backups first.`)) return;
+    const res=await api('/api/profile/import',{profile:prof,dryRun:false,scope:SYNC_SCOPE});
+    SYNC_MSG={ok:!!res.ok,text:`Imported ${res.appliedCount} change(s). Backups: ${res.backup}`+(res.errors&&res.errors.length?'\nErrors: '+res.errors.join('; '):'')};
+    load();loadSyncPreview();
+  }catch(e){alert('Import failed: '+e.message);}
 }
 async function runUpdate(toolId, skipConfirm){
  const sTool=S&&S.tools?S.tools.find(x=>x.id===toolId):null;
@@ -5114,7 +5860,7 @@ document.addEventListener('click',async e=>{const t=e.target;
    document.getElementById('view-overview').classList.toggle('hide',TAB!=='overview');
    document.getElementById('view-settings').classList.toggle('hide',TAB!=='settings');
    document.getElementById('view-harnesses').classList.toggle('hide',TAB!=='harnesses');
-   if(TAB==='settings') renderSettings();
+   if(TAB==='settings'){renderSettings();loadSyncPreview();}
    if(TAB==='harnesses') renderHarnesses();
    return;
  }
@@ -5122,6 +5868,19 @@ document.addEventListener('click',async e=>{const t=e.target;
  if(t.id==='refreshInstalls'){return loadInstalls()}
  if(t.dataset.inst){return runInstall(t.dataset.inst)}
  if(t.dataset.uninst){return runUninstall(t.dataset.uninst)}
+ if(t.dataset.cleancfg){return runCleanConfig(t.dataset.cleancfg)}
+ if(t.dataset.preset){
+   const map={strict:{approval:'strict',sandbox:'on',privacy:'max'},balanced:{approval:'balanced',sandbox:'on',privacy:'max'},permissive:{approval:'permissive',sandbox:'on',privacy:'max'}};
+   if(map[t.dataset.preset]){SYNC_POL={...map[t.dataset.preset]};SYNC_MSG=null;loadSyncPreview();}
+   return;
+ }
+ if(t.id==='privacyLockAll'){
+   SYNC_POL={...SYNC_POL,privacy:'max'};
+   return runSyncApply(SYNC_POL);
+ }
+ if(t.id==='applySync'){return runSyncApply(null)}
+ if(t.id==='exportProfile'){return exportProfile()}
+ if(t.id==='importProfile'){const fi=document.getElementById('importFile');if(fi){fi.value='';fi.click();}return}
  if(t.dataset.stool){STOOL=t.dataset.stool;return renderSettings()}
  const stRow=t.closest('tr[data-strow]');
  if(stRow){const id=stRow.dataset.strow;STOOL=(STOOL===id?'all':id);return renderSettings()}
@@ -5225,6 +5984,14 @@ document.addEventListener('click',async e=>{const t=e.target;
  }catch(err){alert(err.message)}});
 document.addEventListener('change',async e=>{
   const t=e.target;
+  if(t.id==='importFile'){return handleImportFile(t.files&&t.files[0]);}
+  if(t.dataset&&t.dataset.sync){
+    const k=t.dataset.sync;
+    if(k==='scope') SYNC_SCOPE=t.value;
+    else SYNC_POL={...SYNC_POL,[k]:t.value};
+    SYNC_MSG=null;
+    return loadSyncPreview();
+  }
   if(!t.dataset||!t.dataset.setTool) return;
   const tool=t.dataset.setTool, key=t.dataset.setKey;
   const sTool=S&&S.tools?S.tools.find(x=>x.id===tool):null;
@@ -5240,12 +6007,13 @@ document.addEventListener('change',async e=>{
   try{
     await api('/api/set_setting',{tool,key,value:val});
     load();
+    loadSyncPreview();
   }catch(err){
     alert(err.message);
     renderSettings();
   }
 });
-document.getElementById('q').oninput=render;load();loadUsage();loadVersions();loadInstalls();setInterval(()=>{if(!document.hidden)load()},10000);addEventListener('focus',load);
+document.getElementById('q').oninput=render;load();loadUsage();loadVersions();loadInstalls();loadSyncPreview();setInterval(()=>{if(!document.hidden)load()},10000);addEventListener('focus',load);
 </script></body></html>"""
 
 
@@ -5296,6 +6064,10 @@ def start_server(monitor: Monitor, port: int = 0):
                 if self.headers.get("X-Token") != token:
                     return self._send(403, '{"error":"bad token"}')
                 return self._send(200, json.dumps(monitor.installs()))
+            if u.path == "/api/profile/export":
+                if self.headers.get("X-Token") != token:
+                    return self._send(403, '{"error":"bad token"}')
+                return self._send(200, json.dumps(monitor.export_profile(), indent=2))
             self._send(404, '{"error":"not found"}')
 
         def do_POST(self):
@@ -5334,6 +6106,18 @@ def start_server(monitor: Monitor, port: int = 0):
                     return self._send(200, json.dumps(res))
                 elif p == "/api/uninstall":
                     res = monitor.uninstall_tool(body["tool"])
+                    return self._send(200, json.dumps(res))
+                elif p == "/api/clean_config":
+                    res = monitor.clean_config(body["tool"])
+                    return self._send(200, json.dumps(res))
+                elif p == "/api/sync_preview":
+                    res = monitor.sync_preview(body.get("policy") or {}, body.get("scope", "active"), body.get("tools"))
+                    return self._send(200, json.dumps(res))
+                elif p == "/api/sync_apply":
+                    res = monitor.apply_unified_policy(body.get("policy") or {}, body.get("scope", "active"), body.get("tools"))
+                    return self._send(200, json.dumps(res))
+                elif p == "/api/profile/import":
+                    res = monitor.import_profile(body.get("profile") or {}, bool(body.get("dryRun", False)), body.get("scope", "active"))
                     return self._send(200, json.dumps(res))
                 else:
                     return self._send(404, '{"error":"not found"}')
@@ -5436,7 +6220,8 @@ def print_installs(state):
         print(f"\n{t['name']}: {st}")
         if t.get("cliPath"):
             res = t.get("resolvedPath")
-            extra = f" -> {res}" if res and res != t["cliPath"] else ""
+            diff = (res.lower() != t["cliPath"].lower()) if state.get("platform") == "win32" else (res != t["cliPath"])
+            extra = f" -> {res}" if res and diff else ""
             print(f"  binary:    {t['cliPath']}{extra}")
         if t.get("configDir"):
             cfg_tag = "exists" if t.get("configExists") else "none"
@@ -5456,8 +6241,10 @@ def main():
     ap.add_argument("--versions", action="store_true", help="check CLI versions & updates and exit")
     ap.add_argument("--privacy", action="store_true", help="check model-training & telemetry privacy settings and exit")
     ap.add_argument("--installs", action="store_true", help="check harness install status & uninstall methods and exit")
+    ap.add_argument("--export-profile", action="store_true", help="export portable secret-free JSON profile and exit")
+    ap.add_argument("--apply-policy", choices=tuple(UNIFIED_PRESETS), help="sync a unified security posture across harnesses")
     ap.add_argument("--prune", action="store_true", help="forget folders that no longer exist")
-    ap.add_argument("--yes", action="store_true", help="with --prune: skip confirmation")
+    ap.add_argument("--yes", action="store_true", help="with --prune/--apply-policy: skip confirmation")
     ap.add_argument("--tool", choices=sorted(TOOL_IDS), help="limit --list/--usage/--versions/--privacy/--installs/--prune to one tool")
     ap.add_argument("--port", type=int, default=0, help="port for dashboard (default: random)")
     ap.add_argument("--no-browser", action="store_true")
@@ -5465,6 +6252,29 @@ def main():
     a = ap.parse_args()
     monitor = Monitor(a.home)
 
+    if a.export_profile:
+        print(json.dumps(monitor.export_profile(), indent=2))
+        return 0
+    if a.apply_policy:
+        pol = UNIFIED_PRESETS[a.apply_policy]
+        tool_ids = [a.tool] if a.tool else None
+        prev = monitor.sync_preview(pol, scope="active", tool_ids=tool_ids)
+        if not prev["totalChanges"]:
+            print(f"All selected harnesses already match '{a.apply_policy}' posture.")
+            return 0
+        print(f"Unified policy '{a.apply_policy}' changes ({prev['totalChanges']}):")
+        for t in prev["tools"]:
+            if t["changes"]:
+                diff = ", ".join(f"{c['key']}: {c['from']} -> {c['to']}" for c in t["changes"])
+                print(f"  {t['name']}: {diff}")
+        if a.yes or input(f"\nApply {prev['totalChanges']} change(s)? [y/N] ").lower() == "y":
+            res = monitor.apply_unified_policy(pol, scope="active", tool_ids=tool_ids)
+            tot = sum(x["count"] for x in res["applied"])
+            print(f"Applied {tot} change(s). Backup in {res['backup']}")
+            if res["errors"]:
+                for err in res["errors"]:
+                    print(f"  ! {err}")
+        return 0
     if a.installs:
         print_installs(monitor.installs(a.tool))
         return 0
